@@ -8,6 +8,7 @@ class Child {
   final String feeStatus;
   final String status; // 'in_progress', 'pending_approval', 'completed'
   final String currentCodeId;
+  final int level;
   final List<String> codesCompleted;
   final List<String> trophiesEarned;
   final DateTime? lastActive;
@@ -20,6 +21,7 @@ class Child {
     required this.feeStatus,
     required this.status,
     required this.currentCodeId,
+    this.level = 1,
     required this.codesCompleted,
     required this.trophiesEarned,
     this.lastActive,
@@ -33,6 +35,9 @@ class Child {
   DateTime get lastProgressUpdate => lastActive ?? DateTime.now();
 
   factory Child.fromMap(String id, Map<String, dynamic> map) {
+    final codes = List<String>.from(map['codesCompleted'] ?? []);
+    final storedLevel = (map['level'] as num?)?.toInt() ?? 0;
+
     return Child(
       id: id,
       parentId: map['parentId'] ?? '',
@@ -41,7 +46,8 @@ class Child {
       feeStatus: map['feeStatus'] ?? 'paid',
       status: map['status'] ?? 'in_progress',
       currentCodeId: map['currentCodeId'] ?? map['codeId'] ?? 'code_1',
-      codesCompleted: List<String>.from(map['codesCompleted'] ?? []),
+      level: storedLevel > 0 ? storedLevel : 1 + (codes.length ~/ 5),
+      codesCompleted: codes,
       trophiesEarned: List<String>.from(map['trophiesEarned'] ?? []),
       lastActive: (map['lastActive'] as Timestamp?)?.toDate(),
     );
@@ -60,6 +66,7 @@ class Child {
       'feeStatus': feeStatus,
       'status': status,
       'currentCodeId': currentCodeId,
+      'level': level,
       'codesCompleted': codesCompleted,
       'trophiesEarned': trophiesEarned,
       'lastActive': lastActive != null ? Timestamp.fromDate(lastActive!) : FieldValue.serverTimestamp(),

@@ -7,6 +7,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:image_picker/image_picker.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 const Color kDeepOlive = Color(0xFF1A2F25);
 const Color kWarmCream = Color(0xFFFBF9F5);
@@ -51,7 +52,9 @@ class _NativeCropDialogState extends State<_NativeCropDialog> {
                   image: widget.imageBytes,
                   controller: _cropController,
                   onCropped: (croppedData) {
-                    Navigator.pop(context, croppedData);
+                    if (context.mounted) {
+                      Navigator.pop(context, croppedData);
+                    }
                   },
                   aspectRatio: 1 / 1,
                   withCircleUi: true,
@@ -110,7 +113,12 @@ class _NativeCropDialogState extends State<_NativeCropDialog> {
 }
 
 class AccountSettingsScreen extends StatefulWidget {
-  const AccountSettingsScreen({super.key});
+  final bool? isCoach;
+
+  const AccountSettingsScreen({
+    super.key,
+    this.isCoach,
+  });
 
   @override
   State<AccountSettingsScreen> createState() => _AccountSettingsScreenState();
@@ -119,10 +127,13 @@ class AccountSettingsScreen extends StatefulWidget {
 class _AccountSettingsScreenState extends State<AccountSettingsScreen> {
   final FirebaseAuth _auth = FirebaseAuth.instance;
   final FirebaseFirestore _firestore = FirebaseFirestore.instance;
+  static const String _coachWhatsAppNumber = '923312277735';
   final ImagePicker _picker = ImagePicker();
 
   late TextEditingController _nameController;
 
+  String _userRole = 'parent';
+  bool _isLoadingRole = true;
   String? _photoBase64;
   Uint8List? _imageBytes;
   bool _isSaving = false;
@@ -143,22 +154,33 @@ class _AccountSettingsScreenState extends State<AccountSettingsScreen> {
 
   Future<void> _loadUserProfile() async {
     final user = _auth.currentUser;
-    if (user == null) return;
+    if (user == null) {
+      if (mounted) setState(() => _isLoadingRole = false);
+      return;
+    }
 
-    final doc = await _firestore.collection('users').doc(user.uid).get();
-    if (doc.exists) {
-      final data = doc.data()!;
-      if (data.containsKey('photoBase64')) {
+    try {
+      final doc = await _firestore.collection('users').doc(user.uid).get();
+      if (doc.exists && mounted) {
+        final data = doc.data()!;
+        final role = (data['role'] ?? 'parent').toString().toLowerCase();
         final base64Str = data['photoBase64'] as String?;
-        if (base64Str != null && base64Str.isNotEmpty) {
-          setState(() {
+
+        setState(() {
+          _userRole = role;
+          if (base64Str != null && base64Str.isNotEmpty) {
             _photoBase64 = base64Str;
             _imageBytes = base64Decode(
               base64Str.contains(',') ? base64Str.split(',').last : base64Str,
             );
-          });
-        }
+          }
+          _isLoadingRole = false;
+        });
+      } else if (mounted) {
+        setState(() => _isLoadingRole = false);
       }
+    } catch (_) {
+      if (mounted) setState(() => _isLoadingRole = false);
     }
   }
 
@@ -196,6 +218,52 @@ class _AccountSettingsScreenState extends State<AccountSettingsScreen> {
           SnackBar(
             content: Text('Failed to pick or crop image: $e'),
             backgroundColor: Colors.red,
+          ),
+        );
+      }
+    }
+  }
+
+  Future<void> _requestSpecialSessionViaWhatsApp() async {
+    final user = _auth.currentUser;
+    final String parentName = _nameController.text.trim().isNotEmpty
+        ? _nameController.text.trim()
+        : (user?.displayName?.trim().isNotEmpty == true
+            ? user!.displayName!.trim()
+            : '________');
+
+    final String templateMessage =
+        'Assalam-o-Alaikum Sir Suhaib, I would like to request a special session.\n\n'
+        'Parent Name: $parentName\n'
+        'School Name: \n'
+        'Branch Address: \n'
+        'Preferred Day & Time: \n'
+        'Focus / Reason: ';
+
+    final Uri whatsappUri = Uri.parse(
+      'https://wa.me/$_coachWhatsAppNumber?text=${Uri.encodeComponent(templateMessage)}',
+    );
+
+    try {
+      final bool launched = await launchUrl(
+        whatsappUri,
+        mode: LaunchMode.externalApplication,
+      );
+
+      if (!launched && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Could not open WhatsApp.'),
+            backgroundColor: kTerracotta,
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Failed to open WhatsApp: $e'),
+            backgroundColor: kTerracotta,
           ),
         );
       }
@@ -468,6 +536,7 @@ class _AccountSettingsScreenState extends State<AccountSettingsScreen> {
   @override
   Widget build(BuildContext context) {
     final user = _auth.currentUser;
+    final bool isCoachUser = widget.isCoach ?? (_userRole == 'coach');
 
     return Scaffold(
       backgroundColor: kWarmCream,
@@ -581,6 +650,36 @@ class _AccountSettingsScreenState extends State<AccountSettingsScreen> {
               ),
             ),
           ),
+          if (!_isLoadingRole && !isCoachUser) ...[
+            const SizedBox(height: 16),
+            Card(
+              color: Colors.white,
+              elevation: 0,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(16),
+                side: BorderSide(color: kDeepOlive.withOpacity(0.12)),
+              ),
+              child: ListTile(
+                leading: const Icon(Icons.event_available_rounded, color: kTerracotta),
+                title: Text(
+                  'Request a Special Session',
+                  style: GoogleFonts.sourceSans3(
+                    fontWeight: FontWeight.bold,
+                    color: kDeepOlive,
+                  ),
+                ),
+                subtitle: Text(
+                  'Invite Jr. Warrior to your school for a workshop, assembly, or '
+                  'special event. A memorable, hands-on session on self-mastery, '
+                  'resilience, and character that your students will be talking about '
+                  'long after. Click to request a session!',
+                  style: GoogleFonts.sourceSans3(),
+                ),
+                trailing: const Icon(Icons.open_in_new, color: kDeepOlive, size: 18),
+                onTap: _requestSpecialSessionViaWhatsApp,
+              ),
+            ),
+          ],
           const SizedBox(height: 16),
           Card(
             color: Colors.white,

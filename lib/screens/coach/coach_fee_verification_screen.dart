@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:intl/intl.dart';
 import 'package:url_launcher/url_launcher.dart';
+import 'package:jr_warrior_app/utils/fcm_service.dart';
 
 class CoachFeeVerificationScreen extends StatefulWidget {
   const CoachFeeVerificationScreen({super.key});
@@ -26,6 +27,26 @@ class _CoachFeeVerificationScreenState extends State<CoachFeeVerificationScreen>
   void dispose() {
     _tabController.dispose();
     super.dispose();
+  }
+
+  String _formatWarriorNameWithJoiningDate(Map<String, dynamic> childData) {
+    final String name = (childData['name'] ?? 'Warrior').toString().trim();
+
+    DateTime? parseDate(dynamic raw) {
+      if (raw == null) return null;
+      if (raw is Timestamp) return raw.toDate();
+      if (raw is DateTime) return raw;
+      if (raw is String) return DateTime.tryParse(raw);
+      return null;
+    }
+
+    final DateTime? joiningDate =
+        parseDate(childData['approvedAt']) ?? parseDate(childData['createdAt']);
+
+    if (joiningDate == null) return name;
+
+    final String formattedDate = DateFormat('MMM d, yyyy').format(joiningDate);
+    return '$name - $formattedDate';
   }
 
   // Show Dialog to Edit Coach Bank Details
@@ -465,7 +486,7 @@ class _CoachFeeVerificationScreenState extends State<CoachFeeVerificationScreen>
     required double amount,
     required StateSetter setDialogState,
   }) async {
-    setDialogState(() => isIssuing = true);
+    setDialogState(() => _isIssuing = true);
 
     try {
       final firestore = FirebaseFirestore.instance;
@@ -473,7 +494,7 @@ class _CoachFeeVerificationScreenState extends State<CoachFeeVerificationScreen>
 
       if (childrenQuery.docs.isEmpty) {
         if (context.mounted) {
-          setDialogState(() => isIssuing = false);
+          setDialogState(() => _isIssuing = false);
           ScaffoldMessenger.of(context).showSnackBar(
             const SnackBar(
               content: Text('No registered warriors found in the database.'),
@@ -515,6 +536,28 @@ class _CoachFeeVerificationScreenState extends State<CoachFeeVerificationScreen>
 
       await batch.commit();
 
+      final Map<String, List<String>> childrenByParent = {};
+      for (var cDoc in childrenQuery.docs) {
+        final cData = cDoc.data();
+        final pId = (cData['parentId'] ?? '').toString().trim();
+        final cName = (cData['name'] ?? 'Warrior').toString().trim();
+        if (pId.isNotEmpty) {
+          childrenByParent.putIfAbsent(pId, () => []).add(cName);
+        }
+      }
+
+      for (final entry in childrenByParent.entries) {
+        try {
+          await FcmService.sendFeeChallanNotification(
+            parentFcmToken: '',
+            childName: entry.value.join(', '),
+            parentId: entry.key,
+          );
+        } catch (e) {
+          debugPrint('Bulk challan push failed for ${entry.key}: $e');
+        }
+      }
+
       if (context.mounted) {
         Navigator.pop(dialogCtx);
         ScaffoldMessenger.of(context).showSnackBar(
@@ -525,7 +568,7 @@ class _CoachFeeVerificationScreenState extends State<CoachFeeVerificationScreen>
         );
       }
     } catch (e) {
-      setDialogState(() => isIssuing = false);
+      setDialogState(() => _isIssuing = false);
       if (context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
@@ -538,13 +581,13 @@ class _CoachFeeVerificationScreenState extends State<CoachFeeVerificationScreen>
     }
   }
 
-  bool isIssuing = false;
+  bool _isIssuing = false;
 
   void _showIssueChallanDialog(BuildContext context) {
     String? selectedParentId;
     String? selectedParentName;
     String? selectedChildName;
-    isIssuing = false;
+    _isIssuing = false;
     final monthController = TextEditingController(text: DateFormat('MMMM yyyy').format(DateTime.now()));
     final amountController = TextEditingController(text: '5000');
 
@@ -597,7 +640,7 @@ class _CoachFeeVerificationScreenState extends State<CoachFeeVerificationScreen>
                             child: Text(name, style: GoogleFonts.sourceSans3()),
                           );
                         }).toList(),
-                        onChanged: isIssuing
+                        onChanged: _isIssuing
                             ? null
                             : (val) {
                                 if (val == null) return;
@@ -673,12 +716,18 @@ class _CoachFeeVerificationScreenState extends State<CoachFeeVerificationScreen>
                           items: childDocs.map((doc) {
                             final data = doc.data() as Map<String, dynamic>;
                             final childName = (data['name'] ?? 'Warrior').toString();
+                            final displayLabel = _formatWarriorNameWithJoiningDate(data);
+
                             return DropdownMenuItem<String>(
                               value: childName,
-                              child: Text(childName, style: GoogleFonts.sourceSans3()),
+                              child: Text(
+                                displayLabel,
+                                overflow: TextOverflow.ellipsis,
+                                style: GoogleFonts.sourceSans3(),
+                              ),
                             );
                           }).toList(),
-                          onChanged: isIssuing
+                          onChanged: _isIssuing
                               ? null
                               : (val) {
                                   setDialogState(() {
@@ -691,7 +740,7 @@ class _CoachFeeVerificationScreenState extends State<CoachFeeVerificationScreen>
                   const SizedBox(height: 16),
                   TextField(
                     controller: monthController,
-                    enabled: !isIssuing,
+                    enabled: !_isIssuing,
                     decoration: const InputDecoration(
                       labelText: 'Billing Month',
                       hintText: 'e.g. November 2026',
@@ -700,7 +749,7 @@ class _CoachFeeVerificationScreenState extends State<CoachFeeVerificationScreen>
                   const SizedBox(height: 12),
                   TextField(
                     controller: amountController,
-                    enabled: !isIssuing,
+                    enabled: !_isIssuing,
                     keyboardType: TextInputType.number,
                     decoration: const InputDecoration(
                       labelText: 'Amount (PKR)',
@@ -714,7 +763,7 @@ class _CoachFeeVerificationScreenState extends State<CoachFeeVerificationScreen>
               Row(
                 children: [
                   TextButton(
-                    onPressed: isIssuing ? null : () => Navigator.pop(dialogCtx),
+                    onPressed: _isIssuing ? null : () => Navigator.pop(dialogCtx),
                     child: Text(
                       'Cancel',
                       style: GoogleFonts.sourceSans3(color: Colors.grey.shade700),
@@ -729,7 +778,7 @@ class _CoachFeeVerificationScreenState extends State<CoachFeeVerificationScreen>
                       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
                     ),
-                    onPressed: isIssuing
+                    onPressed: _isIssuing
                         ? null
                         : () {
                             final month = monthController.text.trim();
@@ -752,8 +801,9 @@ class _CoachFeeVerificationScreenState extends State<CoachFeeVerificationScreen>
                   ),
                   const SizedBox(width: 6),
                   // Issue Challan Button
+
                   ElevatedButton(
-                    onPressed: (selectedParentId == null || selectedChildName == null || isIssuing)
+                    onPressed: (selectedParentId == null || selectedChildName == null || _isIssuing)
                         ? null
                         : () async {
                             final month = monthController.text.trim();
@@ -763,7 +813,7 @@ class _CoachFeeVerificationScreenState extends State<CoachFeeVerificationScreen>
 
                             if (month.isNotEmpty) {
                               setDialogState(() {
-                                isIssuing = true;
+                                _isIssuing = true;
                               });
 
                               try {
@@ -791,6 +841,19 @@ class _CoachFeeVerificationScreenState extends State<CoachFeeVerificationScreen>
                                   await cDoc.reference.update({'feeStatus': 'due'});
                                 }
 
+                                final cleanParentId = selectedParentId!.trim();
+                                if (cleanParentId.isNotEmpty) {
+                                  try {
+                                    await FcmService.sendFeeChallanNotification(
+                                      parentFcmToken: '',
+                                      childName: selectedChildName!,
+                                      parentId: cleanParentId,
+                                    );
+                                  } catch (e) {
+                                    debugPrint('Error sending fee challan push: $e');
+                                  }
+                                }
+
                                 if (context.mounted) {
                                   Navigator.pop(dialogCtx);
                                   ScaffoldMessenger.of(context).showSnackBar(
@@ -801,9 +864,7 @@ class _CoachFeeVerificationScreenState extends State<CoachFeeVerificationScreen>
                                   );
                                 }
                               } catch (e) {
-                                setDialogState(() {
-                                  isIssuing = false;
-                                });
+                                setDialogState(() => _isIssuing = false);
                                 if (context.mounted) {
                                   ScaffoldMessenger.of(context).showSnackBar(
                                     SnackBar(
@@ -824,7 +885,7 @@ class _CoachFeeVerificationScreenState extends State<CoachFeeVerificationScreen>
                         borderRadius: BorderRadius.circular(10),
                       ),
                     ),
-                    child: isIssuing
+                    child: _isIssuing
                         ? const SizedBox(
                             height: 18,
                             width: 18,

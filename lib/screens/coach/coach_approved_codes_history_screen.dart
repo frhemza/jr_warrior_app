@@ -12,6 +12,7 @@ class CoachApprovedCodesHistoryScreen extends StatelessWidget {
 
   Future<void> _revokeApprovedCode({
     required BuildContext context,
+    required String approvalDocId,
     required String childId,
     required String codeId,
     required String warriorName,
@@ -29,7 +30,7 @@ class CoachApprovedCodesHistoryScreen extends StatelessWidget {
           ),
         ),
         content: Text(
-          'Are you sure you want to reject "$codeTitle" for $warriorName? This code will become locked for the warrior until re-practiced and re-submitted.',
+          'Are you sure you want to revoke "$codeTitle" for $warriorName? This code will become locked for the warrior until re-practiced and re-submitted.',
           style: GoogleFonts.sourceSans3(color: kDeepOlive),
         ),
         actions: [
@@ -51,17 +52,53 @@ class CoachApprovedCodesHistoryScreen extends StatelessWidget {
     final firestore = FirebaseFirestore.instance;
 
     try {
-      // 1. Remove codeId from child's completed list in Firestore
-      await firestore.collection('children').doc(childId).update({
-        'codesCompleted': FieldValue.arrayRemove([codeId]),
-        'lastActive': FieldValue.serverTimestamp(),
-      });
+      final childRef = firestore.collection('children').doc(childId);
 
-      // 2. Mark approval queue submission doc as rejected
+      // 1. Safely remove codeId from child's completed list and recalculate level
+      await firestore.runTransaction((transaction) async {
+        final childSnap = await transaction.get(childRef);
+        if (!childSnap.exists) return;
+
+        final data = childSnap.data() as Map<String, dynamic>;
+        final targetId = codeId.trim();
+        final originalCodes = List.from(data['codesCompleted'] ?? []);
+        
+        debugPrint('--- REVOKE DEBUG ---');
+        debugPrint('Target Code ID to remove: $targetId');
+        debugPrint('Original codesCompleted: $originalCodes');
+
+        final Set<String> uniqueCompletedCodes = originalCodes
+            .map((e) => e.toString().trim())
+            .where((id) => id.isNotEmpty && id != targetId)
+            .toSet();
+
+        final List<String> updatedCodes = uniqueCompletedCodes.toList();
+        final int updatedLevel = 1 + (updatedCodes.length ~/ 5);
+
+        debugPrint('Updated codesCompleted count: ${updatedCodes.length}');
+        debugPrint('Calculated Level: $updatedLevel');
+
+        transaction.update(childRef, {
+          'codesCompleted': updatedCodes,
+          'level': updatedLevel,
+          'lastActive': FieldValue.serverTimestamp(),
+        });
+      });
+      // 2. Update the specific approval queue document directly using its ID
+      if (approvalDocId.isNotEmpty) {
+        await firestore.collection('approvals_queue').doc(approvalDocId).update({
+          'status': 'rejected',
+          'revokedAt': FieldValue.serverTimestamp(),
+          'rejectionReason': 'Revoked by coach from history archive',
+        });
+      }
+
+      // Fallback query update just in case
       final approvalDocs = await firestore
           .collection('approvals_queue')
           .where('childId', isEqualTo: childId)
           .where('codeId', isEqualTo: codeId)
+          .where('status', isEqualTo: 'approved')
           .get();
 
       for (final doc in approvalDocs.docs) {
@@ -96,17 +133,6 @@ class CoachApprovedCodesHistoryScreen extends StatelessWidget {
   Widget build(BuildContext context) {
     return Scaffold(
       backgroundColor: kWarmCream,
-      appBar: AppBar(
-        backgroundColor: kDeepOlive,
-        iconTheme: const IconThemeData(color: Colors.white),
-        title: Text(
-          'Approved Codes & Revocation',
-          style: GoogleFonts.sourceSans3(
-            fontWeight: FontWeight.bold,
-            color: Colors.white,
-          ),
-        ),
-      ),
       body: StreamBuilder<QuerySnapshot>(
         stream: FirebaseFirestore.instance
             .collection('approvals_queue')
@@ -139,6 +165,7 @@ class CoachApprovedCodesHistoryScreen extends StatelessWidget {
           final approvedDocs = approvalsSnapshot.data!.docs;
 
           return ListView.separated(
+            key: const PageStorageKey('approved_codes_list'),
             padding: const EdgeInsets.all(16),
             itemCount: approvedDocs.length,
             separatorBuilder: (_, __) => const SizedBox(height: 12),
@@ -152,6 +179,7 @@ class CoachApprovedCodesHistoryScreen extends StatelessWidget {
               final String? photoBase64 = data['photoBase64'] as String?;
 
               return Card(
+                key: ValueKey(doc.id),
                 color: Colors.white,
                 elevation: 0,
                 shape: RoundedRectangleBorder(
@@ -214,6 +242,7 @@ class CoachApprovedCodesHistoryScreen extends StatelessWidget {
                         child: OutlinedButton.icon(
                           onPressed: () => _revokeApprovedCode(
                             context: context,
+                            approvalDocId: doc.id,
                             childId: childId,
                             codeId: codeId,
                             warriorName: childName,

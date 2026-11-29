@@ -1,3 +1,4 @@
+import 'dart:convert'; // 👈 Needed for base64Decode
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
@@ -18,7 +19,25 @@ class EditorialLibraryScreen extends StatefulWidget {
 class _EditorialLibraryScreenState extends State<EditorialLibraryScreen> {
   final FirebaseFirestore _firestore = FirebaseFirestore.instance;
 
-  void _showArticleDetail(Article article) {
+  void _showArticleDetail(Article article, Map<String, dynamic> data) {
+    // 👈 Extract image from raw Firestore data
+    final rawPhotoData = data['photoBase64'];
+    bool hasValidImage = false;
+    ImageProvider? imageProvider;
+
+    if (rawPhotoData != null && rawPhotoData.toString().trim().isNotEmpty) {
+      try {
+        String base64Str = rawPhotoData.toString().trim();
+        if (base64Str.contains(',')) {
+          base64Str = base64Str.split(',').last;
+        }
+        imageProvider = MemoryImage(base64Decode(base64Str));
+        hasValidImage = true;
+      } catch (e) {
+        hasValidImage = false;
+      }
+    }
+
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
@@ -83,6 +102,21 @@ class _EditorialLibraryScreenState extends State<EditorialLibraryScreen> {
               ),
             ),
             const SizedBox(height: 16),
+            
+            // 👈 Display Cover Image in Detail View if available
+            if (hasValidImage) ...[
+              const SizedBox(height: 8),
+              ClipRRect(
+                borderRadius: BorderRadius.circular(12),
+                child: Image(
+                  image: imageProvider!,
+                  width: double.infinity,
+                  fit: BoxFit.fitWidth, // 👈 Scales to full width while keeping the entire image height intact
+                ),
+              ),
+              const SizedBox(height: 16),
+            ],
+
             const Divider(),
             const SizedBox(height: 16),
             Text(
@@ -127,15 +161,34 @@ class _EditorialLibraryScreenState extends State<EditorialLibraryScreen> {
             );
           }
 
-          final articles = snapshot.data!.docs
-              .map((d) => Article.fromMap(d.id, d.data() as Map<String, dynamic>))
-              .toList();
+          final docs = snapshot.data!.docs;
 
           return ListView.builder(
             padding: const EdgeInsets.all(16),
-            itemCount: articles.length,
+            itemCount: docs.length,
             itemBuilder: (context, index) {
-              final article = articles[index];
+              final doc = docs[index];
+              final data = doc.data() as Map<String, dynamic>;
+              final article = Article.fromMap(doc.id, data);
+
+              // 👈 Parse base64 image for the list card thumbnail
+              final rawPhotoData = data['photoBase64'];
+              bool hasValidImage = false;
+              ImageProvider? imageProvider;
+
+              if (rawPhotoData != null && rawPhotoData.toString().trim().isNotEmpty) {
+                try {
+                  String base64Str = rawPhotoData.toString().trim();
+                  if (base64Str.contains(',')) {
+                    base64Str = base64Str.split(',').last;
+                  }
+                  imageProvider = MemoryImage(base64Decode(base64Str));
+                  hasValidImage = true;
+                } catch (e) {
+                  hasValidImage = false;
+                }
+              }
+
               return Card(
                 color: Colors.white,
                 margin: const EdgeInsets.only(bottom: 12),
@@ -144,30 +197,60 @@ class _EditorialLibraryScreenState extends State<EditorialLibraryScreen> {
                   borderRadius: BorderRadius.circular(14),
                   side: BorderSide(color: kDeepOlive.withOpacity(0.12)),
                 ),
-                child: ListTile(
-                  contentPadding: const EdgeInsets.all(16),
-                  title: Text(
-                    article.title,
-                    style: GoogleFonts.sourceSans3(
-                      fontSize: 18,
-                      fontWeight: FontWeight.bold,
-                      color: kDeepOlive,
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(14),
+                  onTap: () => _showArticleDetail(article, data),
+                  child: Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        // 👈 Thumbnail preview on the list card (if image exists)
+                        if (hasValidImage) ...[
+                          ClipRRect(
+                            borderRadius: BorderRadius.circular(10),
+                            child: Image(
+                              image: imageProvider!,
+                              width: 64,
+                              height: 64,
+                              fit: BoxFit.cover,
+                            ),
+                          ),
+                          const SizedBox(width: 14),
+                        ],
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                article.title,
+                                style: GoogleFonts.sourceSans3(
+                                  fontSize: 18,
+                                  fontWeight: FontWeight.bold,
+                                  color: kDeepOlive,
+                                ),
+                              ),
+                              const SizedBox(height: 6),
+                              Text(
+                                article.summary,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: GoogleFonts.sourceSans3(
+                                  fontSize: 14,
+                                  color: kDeepOlive.withOpacity(0.7),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        const Align(
+                          alignment: Alignment.center,
+                          child: Icon(Icons.arrow_forward_ios, size: 16, color: kTerracotta),
+                        ),
+                      ],
                     ),
                   ),
-                  subtitle: Padding(
-                    padding: const EdgeInsets.only(top: 6.0),
-                    child: Text(
-                      article.summary,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: GoogleFonts.sourceSans3(
-                        fontSize: 14,
-                        color: kDeepOlive.withOpacity(0.7),
-                      ),
-                    ),
-                  ),
-                  trailing: const Icon(Icons.arrow_forward_ios, size: 16, color: kTerracotta),
-                  onTap: () => _showArticleDetail(article),
                 ),
               );
             },

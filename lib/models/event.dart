@@ -6,6 +6,7 @@ class UpcomingEvent {
   final String category; // e.g., "Guest Day - Taekwondo", "Special Class"
   final DateTime eventDate;
   final String description;
+  final String? photoBase64;
 
   UpcomingEvent({
     required this.id,
@@ -13,6 +14,7 @@ class UpcomingEvent {
     required this.category,
     required this.eventDate,
     required this.description,
+    this.photoBase64,
   });
 
   factory UpcomingEvent.fromMap(String id, Map<String, dynamic> map) {
@@ -22,6 +24,7 @@ class UpcomingEvent {
       category: map['category'] ?? 'Event',
       eventDate: (map['eventDate'] as Timestamp?)?.toDate() ?? DateTime.now(),
       description: map['description'] ?? '',
+      photoBase64: map['photoBase64']?.toString(),
     );
   }
 
@@ -31,6 +34,7 @@ class UpcomingEvent {
       'category': category,
       'eventDate': Timestamp.fromDate(eventDate),
       'description': description,
+      if (photoBase64 != null) 'photoBase64': photoBase64,
     };
   }
 }

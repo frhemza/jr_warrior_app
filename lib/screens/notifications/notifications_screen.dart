@@ -1,13 +1,48 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 
-const Color kDeepOlive = Color(0xFFFBF9F5);
+const Color kDeepOlive = Color(0xFF1A2F25);
 const Color kWarmCream = Color(0xFFFBF9F5);
 const Color kTerracotta = Color(0xFFC85A32);
 
-class ParentNotificationsScreen extends StatelessWidget {
+class ParentNotificationsScreen extends StatefulWidget {
   const ParentNotificationsScreen({super.key});
+
+  @override
+  State<ParentNotificationsScreen> createState() =>
+      _ParentNotificationsScreenState();
+}
+
+class _ParentNotificationsScreenState extends State<ParentNotificationsScreen> {
+  late final Stream<QuerySnapshot>> _noticesStream;
+
+  @override
+  void initState() {
+    super.initState();
+    _noticesStream = FirebaseFirestore.instance
+        .collection('notices')
+        .orderBy('createdAt', descending: true)
+        .snapshots();
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _markNotificationsAsRead();
+    });
+  }
+
+  Future<void> _markNotificationsAsRead() async {
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    if (uid == null) return;
+
+    try {
+      await FirebaseFirestore.instance.collection('users').doc(uid).set({
+        'lastNotificationsSeenAt': FieldValue.serverTimestamp(),
+      }, SetOptions(merge: true));
+    } catch (e) {
+      debugPrint('Failed to mark notifications as read: $e');
+    }
+  }
 
   String _getRelativeTime(DateTime? timestamp) {
     if (timestamp == null) return '';
@@ -37,7 +72,8 @@ class ParentNotificationsScreen extends StatelessWidget {
     return Scaffold(
       backgroundColor: kWarmCream,
       appBar: AppBar(
-        backgroundColor: kWarmCream, // Off-white top bar background
+        backgroundColor: kWarmCream,
+        surfaceTintColor: Colors.transparent,
         elevation: 0,
         leading: IconButton(
           icon: const Icon(Icons.arrow_back, color: kDeepOlive),
@@ -53,19 +89,34 @@ class ParentNotificationsScreen extends StatelessWidget {
           ),
         ),
       ),
-      body: StreamBuilder<QuerySnapshot>(
-        stream: FirebaseFirestore.instance
-            .collection('notices')
-            .orderBy('createdAt', descending: true)
-            .snapshots(),
+      body: StreamBuilder<QuerySnapshot>>(
+        stream: _noticesStream,
         builder: (context, snapshot) {
-          if (snapshot.connectionState == ConnectionState.waiting) {
+          if (snapshot.hasError) {
+            return Center(
+              child: Padding(
+                padding: const EdgeInsets.all(24),
+                child: Text(
+                  'Could not load notifications right now.',
+                  textAlign: TextAlign.center,
+                  style: GoogleFonts.sourceSans3(
+                    fontSize: 15,
+                    color: kDeepOlive.withOpacity(0.7),
+                  ),
+                ),
+              ),
+            );
+          }
+
+          if (snapshot.connectionState == ConnectionState.waiting &&
+              !snapshot.hasData) {
             return const Center(
               child: CircularProgressIndicator(color: kTerracotta),
             );
           }
 
-          if (!snapshot.hasData || snapshot.data!.docs.isEmpty) {
+          final docs = snapshot.data?.docs ?? const [];
+          if (docs.isEmpty) {
             return Center(
               child: Column(
                 mainAxisAlignment: MainAxisAlignment.center,
@@ -88,98 +139,114 @@ class ParentNotificationsScreen extends StatelessWidget {
             );
           }
 
-          final docs = snapshot.data!.docs;
-
           return ListView.separated(
             padding: const EdgeInsets.all(16),
             itemCount: docs.length,
             separatorBuilder: (_, __) => const SizedBox(height: 12),
             itemBuilder: (context, index) {
-              final doc = docs[index];
-              final data = doc.data() as Map<String, dynamic>;
-              final title = data['title'] ?? 'Notification';
-              final content = data['content'] ?? '';
-              final Timestamp? createdTimestamp = data['createdAt'] as Timestamp?;
-              final DateTime? createdAt = createdTimestamp?.toDate();
+              final data = docs[index].data();
+              final title = (data['title'] ?? 'Notification').toString();
+              final content = (data['content'] ?? '').toString();
+              final rawCreatedAt = data['createdAt'];
+              final DateTime? createdAt =
+                  rawCreatedAt is Timestamp ? rawCreatedAt.toDate() : null;
               final timeAgo = _getRelativeTime(createdAt);
 
-              return Container(
-                padding: const EdgeInsets.all(16),
-                decoration: BoxDecoration(
-                  color: Colors.white,
-                  borderRadius: BorderRadius.circular(16),
-                  border: Border.all(color: kDeepOlive.withOpacity(0.12)),
-                  boxShadow: [
-                    BoxShadow(
-                      color: kDeepOlive.withOpacity(0.02),
-                      blurRadius: 8,
-                      offset: const Offset(0, 2),
-                    ),
-                  ],
-                ),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Container(
-                      padding: const EdgeInsets.all(10),
-                      decoration: BoxDecoration(
-                        color: kTerracotta.withOpacity(0.12),
-                        shape: BoxShape.circle,
-                      ),
-                      child: const Icon(
-                        Icons.campaign_rounded,
-                        color: kTerracotta,
-                        size: 20,
-                      ),
-                    ),
-                    const SizedBox(width: 14),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Row(
-                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Expanded(
-                                child: Text(
-                                  title,
-                                  style: GoogleFonts.sourceSans3(
-                                    fontWeight: FontWeight.bold,
-                                    fontSize: 16,
-                                    color: kDeepOlive,
-                                  ),
-                                ),
-                              ),
-                              if (timeAgo.isNotEmpty)
-                                Text(
-                                  timeAgo,
-                                  style: GoogleFonts.sourceSans3(
-                                    fontSize: 12,
-                                    color: kDeepOlive.withOpacity(0.5),
-                                    fontWeight: FontWeight.w500,
-                                  ),
-                                ),
-                            ],
-                          ),
-                          const SizedBox(height: 6),
-                          Text(
-                            content,
-                            style: GoogleFonts.sourceSans3(
-                              fontSize: 14,
-                              color: kDeepOlive.withOpacity(0.75),
-                              height: 1.4,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
+              return _NotificationCard(
+                title: title,
+                content: content,
+                timeAgo: timeAgo,
               );
             },
           );
         },
+      ),
+    );
+  }
+}
+
+class _NotificationCard extends StatelessWidget {
+  final String title;
+  final String content;
+  final String timeAgo;
+
+  const _NotificationCard({
+    required this.title,
+    required this.content,
+    required this.timeAgo,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: kDeepOlive.withOpacity(0.12)),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Container(
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: kTerracotta.withOpacity(0.12),
+              shape: BoxShape.circle,
+            ),
+            child: const Icon(
+              Icons.campaign_rounded,
+              color: kTerracotta,
+              size: 20,
+            ),
+          ),
+          const SizedBox(width: 14),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Expanded(
+                      child: Text(
+                        title,
+                        style: GoogleFonts.sourceSans3(
+                          fontWeight: FontWeight.bold,
+                          fontSize: 16,
+                          color: kDeepOlive,
+                        ),
+                      ),
+                    ),
+                    if (timeAgo.isNotEmpty) ...[
+                      const SizedBox(width: 8),
+                      Text(
+                        timeAgo,
+                        style: GoogleFonts.sourceSans3(
+                          fontSize: 12,
+                          color: kDeepOlive.withOpacity(0.5),
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+                if (content.isNotEmpty) ...[
+                  const SizedBox(height: 6),
+                  Text(
+                    content,
+                    style: GoogleFonts.sourceSans3(
+                      fontSize: 14,
+                      color: kDeepOlive.withOpacity(0.75),
+                      height: 1.4,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ],
       ),
     );
   }

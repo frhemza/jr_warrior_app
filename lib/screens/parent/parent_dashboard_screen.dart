@@ -1,15 +1,15 @@
-import '../settings/account_settings_screen.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
-import 'package:jr_warrior_app/screens/parent/parent_fee_challans_screen.dart';
 import 'package:image_picker/image_picker.dart';
 import 'dart:typed_data';
 import 'package:crop_your_image/crop_your_image.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'dart:convert';
 import 'warrior_leaderboard_screen.dart';
+import 'package:intl/intl.dart';
+import 'package:flutter/foundation.dart';
 
 import '../../models/child.dart';
 import '../../models/event.dart';
@@ -122,8 +122,27 @@ class _NativeCropDialogState extends State<_NativeCropDialog> {
 class ParentDashboardScreen extends StatefulWidget {
   const ParentDashboardScreen({super.key});
 
+  static void showAddWarriorDialog(BuildContext context) {
+    _ParentDashboardScreenState._openAddChildDialog(context);
+  }
+
   @override
   State<ParentDashboardScreen> createState() => _ParentDashboardScreenState();
+}
+
+String _formatWarriorTenureDays(dynamic approvedAtField, {dynamic fallbackCreatedAt}) {
+  DateTime? parseDate(dynamic field) {
+    if (field == null) return null;
+    if (field is Timestamp) return field.toDate();
+    if (field is DateTime) return field;
+    if (field is String) return DateTime.tryParse(field);
+    return null;
+  }
+
+  final DateTime? joiningDate = parseDate(approvedAtField) ?? parseDate(fallbackCreatedAt);
+  if (joiningDate == null) return 'Warrior';
+
+  return 'Joined ${DateFormat('MMM d, yyyy').format(joiningDate)}';
 }
 
 class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
@@ -131,7 +150,481 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
   final FirebaseFirestore _firestore = FirebaseFirestore.instance;
 
   String? _selectedChildId;
-  int _currentBottomNavIndex = 0;
+  DateTime? _localLastNotificationsSeenAt;
+
+  // Tracks dismissed level banners immediately in UI state
+  final Map<String, int> _acknowledgedLevels = {};
+  final Set<String> _seededInitialLevels = {};
+  final Map<String, Uint8List> _decodedImageCache = {};
+  final Set<String> _ageSyncedChildIds = {};
+
+  late final Stream<QuerySnapshot> _noticesStream;
+  late final Stream<QuerySnapshot> _warriorCodesStream;
+  late final Stream<QuerySnapshot> _eventsStream;
+  late final Stream<QuerySnapshot> _highlightsStream;
+  Stream<DocumentSnapshot>? _userDocStream;
+  Stream<QuerySnapshot>? _childrenStream;
+  String? _activeUserId;
+
+  void _ensureUserStreams(String? uid) {
+    if (uid == null) {
+      _activeUserId = null;
+      _userDocStream = null;
+      _childrenStream = null;
+      return;
+    }
+    if (_activeUserId != uid ||
+        _userDocStream == null ||
+        _childrenStream == null) {
+      _activeUserId = uid;
+      _userDocStream = _firestore.collection('users').doc(uid).snapshots();
+      _childrenStream = _firestore
+          .collection('children')
+          .where('parentId', isEqualTo: uid)
+          .snapshots();
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _noticesStream = _firestore.collection('notices').snapshots();
+    _warriorCodesStream = _firestore.collection('warrior_codes').snapshots();
+    _eventsStream = _firestore.collection('events').snapshots();
+    _highlightsStream = _firestore.collection('highlights').snapshots();
+  }
+
+  Uint8List? _decodeCachedBytes(String? raw) {
+    if (raw == null) return null;
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty ||
+        trimmed.startsWith('http://') ||
+        trimmed.startsWith('https://')) {
+      return null;
+    }
+
+    final cached = _decodedImageCache[trimmed];
+    if (cached != null) return cached;
+
+    try {
+      final cleaned =
+          trimmed.contains(',') ? trimmed.split(',').last.trim() : trimmed;
+      final bytes = base64Decode(cleaned);
+      _decodedImageCache[trimmed] = bytes;
+      return bytes;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  void _scheduleAgeSyncOnce(String childId, Map<String, dynamic> childData) {
+    if (_ageSyncedChildIds.contains(childId)) return;
+    _ageSyncedChildIds.add(childId);
+    _syncWarriorAgeIfBirthdayPassed(childId: childId, childData: childData);
+  }
+
+  int _resolveWarriorLevel(Map<String, dynamic> data) {
+    final List completedCodes = (data['codesCompleted'] as List?) ?? const [];
+    final int storedLevel = int.tryParse('${data['level'] ?? 0}') ?? 0;
+    final int level =
+        storedLevel > 0 ? storedLevel : 1 + (completedCodes.length ~/ 5);
+    return level.clamp(1, 5);
+  }
+
+  ImageProvider? _decodeAvatarProvider(String? rawPhoto) {
+    final bytes = _decodeCachedBytes(rawPhoto);
+    if (bytes == null) return null;
+    return MemoryImage(bytes);
+  }
+
+  Map<String, String> _getRankDetails(int level, String warriorName) {
+    final safeName =
+        warriorName.trim().isEmpty ? 'Your warrior' : warriorName.trim();
+    switch (level) {
+      case 1:
+        return {
+          'badge': '🛡️ Level 1 - Recruit',
+          'description':
+              '$safeName is at Recruit status—where every great Warrior begins. Complete 5 codes in total to earn Scout status.',
+        };
+      case 2:
+        return {
+          'badge': '🧭 Level 2 - Scout',
+          'description':
+              '$safeName has risen to Scout—learning fast and growing braver every week.',
+        };
+      case 3:
+        return {
+          'badge': '⚔️ Level 3 - Guardian',
+          'description':
+              '$safeName is now a Guardian—strong, patient, and looking out for others.',
+        };
+      case 4:
+        return {
+          'badge': '🏆 Level 4 - Champion',
+          'description':
+              '$safeName has become a Champion—one rank from the top, setting an example for peers.',
+        };
+      case 5:
+      default:
+        return {
+          'badge': '🌟 Level 5 - Warrior',
+          'description':
+              '$safeName has reached WARRIOR—the highest rank, having lived all 20 codes.',
+        };
+    }
+  }
+
+  Future<void> _acknowledgeLevelChange(String childId, int newLevel) async {
+    setState(() {
+      _acknowledgedLevels[childId] = newLevel;
+    });
+
+    try {
+      await _firestore.collection('children').doc(childId).update({
+        'lastSeenParentLevel': newLevel,
+      });
+    } catch (e) {
+      debugPrint('Failed to update lastSeenParentLevel: $e');
+    }
+  }
+
+  Widget _buildLevelChangeBannerSection(
+    List<QueryDocumentSnapshot> childrenDocs,
+  ) {
+    final List<Widget> banners = [];
+
+    for (final doc in childrenDocs) {
+      final data = doc.data() as Map<String, dynamic>;
+      final status = (data['status'] ?? 'in_progress').toString();
+      if (status == 'pending_coach_approval') continue;
+
+      final String childId = doc.id;
+      final int currentLevel = _resolveWarriorLevel(data);
+
+      // Seed existing warriors once so they only show a banner on actual level changes
+      if (!_acknowledgedLevels.containsKey(childId) &&
+          data['lastSeenParentLevel'] == null) {
+        if (!_seededInitialLevels.contains(childId)) {
+          _seededInitialLevels.add(childId);
+          _firestore.collection('children').doc(childId).update({
+            'lastSeenParentLevel': currentLevel,
+          });
+        }
+        continue;
+      }
+
+      final int lastSeenLevel = _acknowledgedLevels[childId] ??
+          (data['lastSeenParentLevel'] as num?)?.toInt() ??
+          currentLevel;
+
+      if (currentLevel == lastSeenLevel) continue;
+
+      final bool leveledUp = currentLevel > lastSeenLevel;
+      final String warriorName =
+          (data['name'] ?? 'Your Warrior').toString().trim();
+      final String initial =
+          warriorName.isNotEmpty ? warriorName[0].toUpperCase() : 'W';
+      final String? rawPhoto =
+          (data['photoBase64'] as String?) ?? (data['photoUrl'] as String?);
+      final ImageProvider? avatarProvider = _decodeAvatarProvider(rawPhoto);
+
+      final Color bgStart =
+          leveledUp ? const Color(0xFFECFDF5) : const Color(0xFFFFF7ED);
+      final Color bgEnd =
+          leveledUp ? const Color(0xFFFEF3C7) : const Color(0xFFFFEDD5);
+      final Color borderColor =
+          leveledUp ? const Color(0xFF10B981) : kTerracotta;
+      final Color accentColor =
+          leveledUp ? const Color(0xFF065F46) : const Color(0xFF9A3412);
+
+      banners.add(
+        Container(
+          margin: const EdgeInsets.only(bottom: 12),
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              colors: [bgStart, bgEnd],
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+            ),
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(color: borderColor, width: 1.5),
+          ),
+          child: Material(
+            color: Colors.transparent,
+            child: InkWell(
+              borderRadius: BorderRadius.circular(16),
+              onTap: () {
+                _acknowledgeLevelChange(childId, currentLevel);
+                _showNewLevelPopup(
+                  warriorName: warriorName,
+                  previousLevel: lastSeenLevel,
+                  newLevel: currentLevel,
+                  leveledUp: leveledUp,
+                  avatarProvider: avatarProvider,
+                );
+              },
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 12,
+                ),
+                child: Row(
+                  children: [
+                    CircleAvatar(
+                      radius: 22,
+                      backgroundColor: kDeepOlive,
+                      backgroundImage: avatarProvider,
+                      child: avatarProvider == null
+                          ? Text(
+                              initial,
+                              style: GoogleFonts.sourceSans3(
+                                color: kWarmCream,
+                                fontWeight: FontWeight.bold,
+                                fontSize: 17,
+                              ),
+                            )
+                          : null,
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: borderColor.withOpacity(0.15),
+                              borderRadius: BorderRadius.circular(6),
+                            ),
+                            child: Text(
+                              leveledUp
+                                  ? '🎉 NEW ACCOMPLISHMENT • LEVEL UP'
+                                  : '💪 WORK HARDER • LEVEL UPDATE',
+                              style: GoogleFonts.sourceSans3(
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.bold,
+                                letterSpacing: 0.5,
+                                color: accentColor,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            leveledUp
+                                ? '$warriorName leveled up to Level $currentLevel!'
+                                : '$warriorName dropped to Level $currentLevel — time to work harder!',
+                            style: GoogleFonts.sourceSans3(
+                              fontSize: 15,
+                              fontWeight: FontWeight.bold,
+                              color: kDeepOlive,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            'Tap to view Level $currentLevel details',
+                            style: GoogleFonts.sourceSans3(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w600,
+                              color: kDeepOlive.withOpacity(0.72),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Icon(
+                      Icons.arrow_forward_ios,
+                      size: 16,
+                      color: accentColor,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    if (banners.isEmpty) return const SizedBox.shrink();
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Column(children: banners),
+    );
+  }
+
+  void _showNewLevelPopup({
+    required String warriorName,
+    required int previousLevel,
+    required int newLevel,
+    required bool leveledUp,
+    ImageProvider? avatarProvider,
+  }) {
+    final rankInfo = _getRankDetails(newLevel, warriorName);
+    final String initial =
+        warriorName.isNotEmpty ? warriorName[0].toUpperCase() : 'W';
+
+    showDialog(
+      context: context,
+      builder: (dialogCtx) => AlertDialog(
+        backgroundColor: kWarmCream,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        contentPadding: const EdgeInsets.fromLTRB(22, 24, 22, 16),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            CircleAvatar(
+              radius: 32,
+              backgroundColor: kDeepOlive,
+              backgroundImage: avatarProvider,
+              child: avatarProvider == null
+                  ? Text(
+                      initial,
+                      style: GoogleFonts.sourceSans3(
+                        color: kWarmCream,
+                        fontWeight: FontWeight.bold,
+                        fontSize: 24,
+                      ),
+                    )
+                  : null,
+            ),
+            const SizedBox(height: 12),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+              decoration: BoxDecoration(
+                color: leveledUp
+                    ? const Color(0xFF10B981).withOpacity(0.15)
+                    : kTerracotta.withOpacity(0.15),
+                borderRadius: BorderRadius.circular(20),
+              ),
+              child: Text(
+                'Level $previousLevel → Level $newLevel',
+                style: GoogleFonts.sourceSans3(
+                  fontSize: 12,
+                  fontWeight: FontWeight.bold,
+                  color: leveledUp ? const Color(0xFF065F46) : kTerracotta,
+                ),
+              ),
+            ),
+            const SizedBox(height: 10),
+            Text(
+              leveledUp
+                  ? 'Congratulations, $warriorName!'
+                  : 'Keep Working Hard, $warriorName!',
+              textAlign: TextAlign.center,
+              style: GoogleFonts.sourceSans3(
+                fontSize: 21,
+                fontWeight: FontWeight.bold,
+                color: kDeepOlive,
+              ),
+            ),
+            const SizedBox(height: 12),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: const Color(0xFFFFFBEB),
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: const Color(0xFFFDE68A), width: 1.5),
+              ),
+              child: Column(
+                children: [
+                  Text(
+                    rankInfo['badge']!,
+                    textAlign: TextAlign.center,
+                    style: GoogleFonts.sourceSans3(
+                      fontSize: 17,
+                      fontWeight: FontWeight.bold,
+                      color: const Color(0xFF78350F),
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    rankInfo['description']!,
+                    textAlign: TextAlign.center,
+                    style: GoogleFonts.sourceSans3(
+                      fontSize: 13.5,
+                      height: 1.4,
+                      color: const Color(0xFF92400E),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
+            Text(
+              leveledUp
+                  ? 'Consistent effort and discipline paid off. Keep up the momentum!'
+                  : 'A code was revoked or reset, bringing your level down. Practice consistently at home to earn your rank back!',
+              textAlign: TextAlign.center,
+              style: GoogleFonts.sourceSans3(
+                fontSize: 13.5,
+                height: 1.4,
+                color: kDeepOlive.withOpacity(0.8),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          SizedBox(
+            width: double.infinity,
+            child: ElevatedButton(
+              onPressed: () => Navigator.pop(dialogCtx),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: leveledUp ? kDeepOlive : kTerracotta,
+                foregroundColor: kWarmCream,
+                padding: const EdgeInsets.symmetric(vertical: 12),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12),
+                ),
+              ),
+              child: Text(
+                leveledUp ? 'Awesome!' : 'Got It, Let\'s Practice',
+                style: GoogleFonts.sourceSans3(
+                  fontWeight: FontWeight.bold,
+                  fontSize: 15,
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  DateTime? _parseArticleDate(dynamic raw) {
+    if (raw == null) return null;
+    if (raw is Timestamp) return raw.toDate();
+    if (raw is DateTime) return raw;
+    if (raw is String) return DateTime.tryParse(raw);
+    return null;
+  }
+
+  DateTime? _resolveParentStartDate(List<QueryDocumentSnapshot> childrenDocs) {
+    DateTime? earliest;
+    for (final doc in childrenDocs) {
+      final data = doc.data() as Map<String, dynamic>;
+      final candidate =
+          _parseArticleDate(data['approvedAt']) ?? _parseArticleDate(data['createdAt']);
+      if (candidate != null) {
+        if (earliest == null || candidate.isBefore(earliest)) {
+          earliest = candidate;
+        }
+      }
+    }
+    return earliest;
+  }
+
+  int _elapsedDaysSince(DateTime? startDate) {
+    if (startDate == null) return 0;
+    final days = DateTime.now().difference(startDate).inDays;
+    return days < 0 ? 0 : days;
+  }
 
   String _getRelativeTime(DateTime? timestamp) {
     if (timestamp == null) return '';
@@ -156,6 +649,23 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
   }
 
   void _openNotificationsFeed(List<Notice> notices) {
+    final uid = _auth.currentUser?.uid;
+    DateTime seenTime = DateTime.now();
+    for (final n in notices) {
+      if (n.createdAt != null && n.createdAt!.isAfter(seenTime)) {
+        seenTime = n.createdAt!;
+      }
+    }
+
+    if (uid != null) {
+      setState(() {
+        _localLastNotificationsSeenAt = seenTime;
+      });
+      _firestore.collection('users').doc(uid).set({
+        'lastNotificationsSeenAt': FieldValue.serverTimestamp(),
+      }, SetOptions(merge: true));
+    }
+
     Navigator.push(
       context,
       MaterialPageRoute(
@@ -164,14 +674,10 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
     );
   }
 
-  void _showAllCodesModal({
-    required BuildContext context,
-    required List<QueryDocumentSnapshot> docs,
-    required List completedCodes,
-    required Set<String> pendingCodeIds,
-    required int activeIndex,
+  void _openWarriorProfileSheet({
     required String childId,
-    required String childName,
+    required Child fallbackChild,
+    required Map<String, dynamic> fallbackData,
   }) {
     showModalBottomSheet(
       context: context,
@@ -180,257 +686,371 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
       ),
-      builder: (sheetContext) => DraggableScrollableSheet(
-        initialChildSize: 0.85,
-        maxChildSize: 0.95,
-        minChildSize: 0.5,
-        expand: false,
-        builder: (_, scrollController) => Column(
-          children: [
-            const SizedBox(height: 12),
-            Container(
-              width: 40,
-              height: 4,
-              decoration: BoxDecoration(
-                color: kDeepOlive.withOpacity(0.2),
-                borderRadius: BorderRadius.circular(2),
-              ),
-            ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(20, 16, 20, 12),
-              child: Row(
+      builder: (sheetContext) {
+        return DraggableScrollableSheet(
+          initialChildSize: 0.88,
+          minChildSize: 0.5,
+          maxChildSize: 0.95,
+          expand: false,
+          builder: (context, scrollController) {
+            return StreamBuilder<DocumentSnapshot>(
+              stream: _firestore.collection('children').doc(childId).snapshots(),
+              builder: (context, snapshot) {
+                Map<String, dynamic> liveData = fallbackData;
+                Child liveChild = fallbackChild;
+
+                if (snapshot.hasData && snapshot.data!.exists) {
+                  liveData = snapshot.data!.data() as Map<String, dynamic>;
+                  liveChild = Child.fromMap(snapshot.data!.id, liveData);
+                }
+
+                return Column(
+                  children: [
+                    const SizedBox(height: 10),
+                    Center(
+                      child: Container(
+                        width: 42,
+                        height: 4,
+                        decoration: BoxDecoration(
+                          color: kDeepOlive.withOpacity(0.25),
+                          borderRadius: BorderRadius.circular(2),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Expanded(
+                      child: SingleChildScrollView(
+                        controller: scrollController,
+                        padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
+                        child: _buildWarriorProfileCard(liveChild, liveData),
+                      ),
+                    ),
+                  ],
+                );
+              },
+            );
+          },
+        );
+      },
+    );
+  }
+
+  void _showAllCodesModal({
+    required BuildContext context,
+    required List<QueryDocumentSnapshot> docs,
+    required List completedCodes,
+    required Set<String> pendingCodeIds,
+    required Set<String> rejectedCodeIds,
+    required Set<String> approvedCodeIds,
+    required int activeIndex,
+    required String childId,
+    required String childName,
+  }) {
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (context) {
+        return Container(
+          height: MediaQuery.of(context).size.height * 0.75,
+          padding: const EdgeInsets.fromLTRB(20, 24, 20, 20),
+          decoration: const BoxDecoration(
+            color: Colors.white,
+            borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
                   Text(
-                    'All Code Progress & History',
+                    'All Warrior Codes ($childName)',
                     style: GoogleFonts.sourceSans3(
-                      fontSize: 18,
+                      fontSize: 20,
                       fontWeight: FontWeight.bold,
                       color: kDeepOlive,
                     ),
                   ),
                   IconButton(
                     icon: const Icon(Icons.close, color: kDeepOlive),
-                    onPressed: () => Navigator.pop(sheetContext),
+                    onPressed: () => Navigator.pop(context),
                   ),
                 ],
               ),
-            ),
-            const Divider(height: 1),
-            Expanded(
-              child: ListView.builder(
-                controller: scrollController,
-                padding: const EdgeInsets.all(16),
-                itemCount: docs.length,
-                itemBuilder: (context, index) {
-                  final doc = docs[index];
-                  final codeData = doc.data() as Map<String, dynamic>;
-                  final codeId = doc.id;
-                  final title = codeData['title'] ?? 'Warrior Code';
-                  final reward = codeData['milestoneReward'] ?? '';
+              const SizedBox(height: 12),
+              Expanded(
+                child: ListView.builder(
+                  itemCount: docs.length,
+                  itemBuilder: (context, index) {
+                    final doc = docs[index];
+                    final codeData = doc.data() as Map<String, dynamic>;
+                    final codeId = doc.id;
+                    final title = codeData['title'] ?? 'Warrior Code';
+                    final reward = codeData['milestoneReward'] ?? '';
 
-                  final isCompleted = completedCodes.contains(codeId);
-                  final isPending = pendingCodeIds.contains(codeId);
-                  final isCurrent = !isCompleted && index == activeIndex;
-                  final isUnlocked = isCompleted || isPending || isCurrent;
+                    final isCompleted = completedCodes.contains(codeId) || approvedCodeIds.contains(codeId);
+                    final isPending = pendingCodeIds.contains(codeId);
+                    final isRejected = rejectedCodeIds.contains(codeId);
+                    final isCurrent = !isCompleted && !isRejected && !isPending && index == activeIndex;
+                    final isUnlocked = isCompleted || isPending || isRejected || isCurrent;
 
-                  Color cardBg = Colors.white;
-                  Color borderColor = kDeepOlive.withOpacity(0.12);
-                  Color statusBg = const Color(0xFFE8F5E9);
-                  Color statusTextColor = Colors.green.shade700;
-                  String statusText = 'Completed';
-                  Widget leadingIcon = const CircleAvatar(
-                    radius: 18,
-                    backgroundColor: Color(0xFFE8F5E9),
-                    child: Icon(Icons.check_circle, color: Colors.green, size: 22),
-                  );
-
-                  if (isCompleted) {
-                    statusBg = const Color(0xFFE8F5E9);
-                    statusTextColor = Colors.green.shade700;
-                    statusText = 'Completed';
-                    leadingIcon = const CircleAvatar(
+                    Color cardBg = Colors.white;
+                    Color borderColor = kDeepOlive.withOpacity(0.12);
+                    Color statusBg = const Color(0xFFE8F5E9);
+                    Color statusTextColor = Colors.green.shade700;
+                    String statusText = 'Completed';
+                    Widget leadingIcon = const CircleAvatar(
                       radius: 18,
                       backgroundColor: Color(0xFFE8F5E9),
                       child: Icon(Icons.check_circle, color: Colors.green, size: 22),
                     );
-                  } else if (isPending) {
-                    borderColor = Colors.orange.shade300;
-                    statusBg = Colors.orange.withOpacity(0.15);
-                    statusTextColor = Colors.orange.shade800;
-                    statusText = 'Pending Review';
-                    leadingIcon = CircleAvatar(
-                      radius: 18,
-                      backgroundColor: Colors.orange.withOpacity(0.15),
-                      child: Icon(Icons.hourglass_top, color: Colors.orange.shade800, size: 20),
-                    );
-                  } else if (isCurrent) {
-                    borderColor = kTerracotta;
-                    statusBg = const Color(0xFFFDE8E4);
-                    statusTextColor = kTerracotta;
-                    statusText = 'In Progress (Active)';
-                    leadingIcon = const CircleAvatar(
-                      radius: 18,
-                      backgroundColor: Color(0xFFFDE8E4),
-                      child: Icon(Icons.play_arrow_rounded, color: kTerracotta, size: 24),
-                    );
-                  } else {
-                    statusBg = Colors.grey.shade100;
-                    statusTextColor = Colors.grey.shade600;
-                    statusText = 'Locked';
-                    leadingIcon = CircleAvatar(
-                      radius: 18,
-                      backgroundColor: Colors.grey.shade100,
-                      child: Icon(Icons.lock_outline, color: Colors.grey.shade500, size: 20),
-                    );
-                  }
 
-                  return GestureDetector(
-                    onTap: () {
-                      if (!isUnlocked) {
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          SnackBar(
-                            content: Text('Complete previous Warrior Codes to unlock $title.'),
-                            behavior: SnackBarBehavior.floating,
-                            duration: const Duration(seconds: 2),
+                    if (isCompleted) {
+                      statusBg = const Color(0xFFE8F5E9);
+                      statusTextColor = Colors.green.shade700;
+                      statusText = 'Completed';
+                      leadingIcon = const CircleAvatar(
+                        radius: 18,
+                        backgroundColor: Color(0xFFE8F5E9),
+                        child: Icon(Icons.check_circle, color: Colors.green, size: 22),
+                      );
+                    } else if (isRejected) {
+                      borderColor = Colors.red.shade300;
+                      statusBg = Colors.red.withOpacity(0.12);
+                      statusTextColor = Colors.red.shade800;
+                      statusText = 'Rejected (Please Redo)';
+                      leadingIcon = CircleAvatar(
+                        radius: 18,
+                        backgroundColor: Colors.red.withOpacity(0.12),
+                        child: Icon(Icons.error_outline, color: Colors.red.shade800, size: 20),
+                      );
+                    } else if (isPending) {
+                      borderColor = Colors.orange.shade300;
+                      statusBg = Colors.orange.withOpacity(0.15);
+                      statusTextColor = Colors.orange.shade800;
+                      statusText = 'Pending Review';
+                      leadingIcon = CircleAvatar(
+                        radius: 18,
+                        backgroundColor: Colors.orange.withOpacity(0.15),
+                        child: Icon(Icons.hourglass_top, color: Colors.orange.shade800, size: 20),
+                      );
+                    } else if (isCurrent) {
+                      borderColor = kTerracotta;
+                      statusBg = const Color(0xFFFDE8E4);
+                      statusTextColor = kTerracotta;
+                      statusText = 'In Progress (Active)';
+                      leadingIcon = const CircleAvatar(
+                        radius: 18,
+                        backgroundColor: Color(0xFFFDE8E4),
+                        child: Icon(Icons.play_arrow_rounded, color: kTerracotta, size: 24),
+                      );
+                    } else {
+                      statusBg = Colors.grey.shade100;
+                      statusTextColor = Colors.grey.shade600;
+                      statusText = 'Locked';
+                      leadingIcon = CircleAvatar(
+                        radius: 18,
+                        backgroundColor: Colors.grey.shade100,
+                        child: Icon(Icons.lock_outline, color: Colors.grey.shade500, size: 20),
+                      );
+                    }
+
+                    return GestureDetector(
+                      onTap: () {
+                        if (!isUnlocked) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(
+                              content: Text('Complete previous Warrior Codes to unlock $title.'),
+                              behavior: SnackBarBehavior.floating,
+                              duration: const Duration(seconds: 2),
+                            ),
+                          );
+                          return;
+                        }
+
+                        Navigator.pop(context);
+                        Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                            builder: (_) => CodeDetailScreen(
+                              childId: childId,
+                              codeId: codeId,
+                            ),
                           ),
                         );
-                        return;
-                      }
-
-                      Navigator.pop(sheetContext);
-                      Navigator.push(
-                        context,
-                        MaterialPageRoute(
-                          builder: (_) => CodeDetailScreen(
-                            childId: childId,
-                            codeId: codeId,
+                      },
+                      child: Opacity(
+                        opacity: isUnlocked ? 1.0 : 0.6,
+                        child: Container(
+                          margin: const EdgeInsets.only(bottom: 12),
+                          padding: const EdgeInsets.all(14),
+                          decoration: BoxDecoration(
+                            color: cardBg,
+                            borderRadius: BorderRadius.circular(16),
+                            border: Border.all(color: borderColor, width: isCurrent ? 1.5 : 1),
                           ),
-                        ),
-                      );
-                    },
-                    child: Opacity(
-                      opacity: isUnlocked ? 1.0 : 0.6,
-                      child: Container(
-                        margin: const EdgeInsets.only(bottom: 10),
-                        padding: const EdgeInsets.all(14),
-                        decoration: BoxDecoration(
-                          color: cardBg,
-                          borderRadius: BorderRadius.circular(16),
-                          border: Border.all(color: borderColor, width: isCurrent ? 1.5 : 1),
-                        ),
-                        child: Row(
-                          children: [
-                            leadingIcon,
-                            const SizedBox(width: 14),
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(
-                                    title,
-                                    style: GoogleFonts.sourceSans3(
-                                      fontWeight: FontWeight.bold,
-                                      fontSize: 16,
-                                      color: kDeepOlive,
-                                    ),
-                                  ),
-                                  if (reward.isNotEmpty)
+                          child: Row(
+                            children: [
+                              leadingIcon,
+                              const SizedBox(width: 14),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
                                     Text(
-                                      'Reward: $reward',
+                                      title,
                                       style: GoogleFonts.sourceSans3(
-                                        fontSize: 12,
-                                        color: kDeepOlive.withOpacity(0.65),
+                                        fontWeight: FontWeight.bold,
+                                        fontSize: 16,
+                                        color: kDeepOlive,
                                       ),
                                     ),
-                                ],
-                              ),
-                            ),
-                            Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                              decoration: BoxDecoration(
-                                color: statusBg,
-                                borderRadius: BorderRadius.circular(8),
-                              ),
-                              child: Text(
-                                statusText,
-                                style: GoogleFonts.sourceSans3(
-                                  fontWeight: FontWeight.bold,
-                                  fontSize: 11,
-                                  color: statusTextColor,
+                                    if (reward.isNotEmpty)
+                                      Text(
+                                        'Reward: $reward',
+                                        style: GoogleFonts.sourceSans3(
+                                          fontSize: 12,
+                                          color: kDeepOlive.withOpacity(0.65),
+                                        ),
+                                      ),
+                                  ],
                                 ),
                               ),
-                            ),
-                          ],
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                                decoration: BoxDecoration(
+                                  color: statusBg,
+                                  borderRadius: BorderRadius.circular(8),
+                                ),
+                                child: Text(
+                                  statusText,
+                                  style: GoogleFonts.sourceSans3(
+                                    fontWeight: FontWeight.bold,
+                                    fontSize: 11,
+                                    color: statusTextColor,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
                       ),
-                    ),
-                  );
-                },
+                    );
+                  },
+                ),
               ),
-            ),
-          ],
-        ),
-      ),
+            ],
+          ),
+        );
+      },
     );
   }
 
-  void _showEventDetailModal(UpcomingEvent event) {
+  void _showEventDetailModal(UpcomingEvent event, {String postedDate = ''}) {
+    final rawImage = (event.photoBase64 ?? '').trim();
+    final hasImage = rawImage.isNotEmpty;
+
+    Widget buildEventImage(String source) {
+      if (source.startsWith('http://') || source.startsWith('https://')) {
+        return Image.network(
+          source,
+          width: double.infinity,
+          fit: BoxFit.contain,
+          errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+        );
+      }
+      try {
+        final cleanBase64 =
+            source.contains(',') ? source.split(',').last.trim() : source;
+        return Image.memory(
+          base64Decode(cleanBase64),
+          width: double.infinity,
+          fit: BoxFit.contain,
+          gaplessPlayback: true,
+          errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+        );
+      } catch (_) {
+        return const SizedBox.shrink();
+      }
+    }
+
     showDialog(
       context: context,
-      builder: (modalCtx) => Dialog(
-        backgroundColor: Colors.transparent,
-        insetPadding: const EdgeInsets.all(16),
-        child: Container(
-          constraints: const BoxConstraints(maxWidth: 550),
+      builder: (context) => Dialog(
+        backgroundColor: Colors.white,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(24),
+        ),
+        child: SingleChildScrollView(
           padding: const EdgeInsets.all(20),
-          decoration: BoxDecoration(
-            color: kWarmCream,
-            borderRadius: BorderRadius.circular(20),
-          ),
           child: Column(
             mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                    decoration: BoxDecoration(
-                      color: kTerracotta.withOpacity(0.12),
-                      borderRadius: BorderRadius.circular(8),
-                    ),
-                    child: Text(
-                      event.category.toUpperCase(),
-                      style: GoogleFonts.sourceSans3(
-                        fontSize: 11,
-                        fontWeight: FontWeight.bold,
-                        color: kTerracotta,
+                  Row(
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                        decoration: BoxDecoration(
+                          color: kTerracotta.withOpacity(0.12),
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: Text(
+                          event.category.toUpperCase(),
+                          style: GoogleFonts.sourceSans3(
+                            fontSize: 11,
+                            fontWeight: FontWeight.bold,
+                            color: kTerracotta,
+                          ),
+                        ),
                       ),
-                    ),
+                      if (postedDate.isNotEmpty) ...[
+                        const SizedBox(width: 8),
+                        Text(
+                          '• $postedDate',
+                          style: GoogleFonts.sourceSans3(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            color: kDeepOlive.withOpacity(0.55),
+                          ),
+                        ),
+                      ],
+                    ],
                   ),
                   IconButton(
+                    constraints: const BoxConstraints(),
+                    padding: EdgeInsets.zero,
                     icon: const Icon(Icons.close, color: kDeepOlive),
-                    onPressed: () => Navigator.pop(modalCtx),
-                  ),
+                    onPressed: () => Navigator.pop(context),
+                  )
                 ],
               ),
-              const SizedBox(height: 12),
+              if (hasImage) ...[
+                const SizedBox(height: 14),
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(14),
+                  child: buildEventImage(rawImage),
+                ),
+              ],
+              const SizedBox(height: 14),
               Text(
                 event.title,
                 style: GoogleFonts.sourceSans3(
-                  fontSize: 20,
+                  fontSize: 22,
                   fontWeight: FontWeight.bold,
                   color: kDeepOlive,
                 ),
               ),
-              const SizedBox(height: 12),
+              const SizedBox(height: 8),
               Text(
                 event.description,
                 style: GoogleFonts.sourceSans3(
                   fontSize: 15,
-                  color: kDeepOlive.withOpacity(0.85),
+                  color: kDeepOlive.withOpacity(0.75),
                   height: 1.4,
                 ),
               ),
@@ -438,15 +1058,23 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
               Align(
                 alignment: Alignment.centerRight,
                 child: ElevatedButton(
+                  onPressed: () => Navigator.pop(context),
                   style: ElevatedButton.styleFrom(
                     backgroundColor: kTerracotta,
                     foregroundColor: Colors.white,
+                    elevation: 0,
+                    padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 10),
                     shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(10),
+                      borderRadius: BorderRadius.circular(12),
                     ),
                   ),
-                  onPressed: () => Navigator.pop(modalCtx),
-                  child: const Text('Close'),
+                  child: Text(
+                    'Close',
+                    style: GoogleFonts.sourceSans3(
+                      fontWeight: FontWeight.bold,
+                      fontSize: 14,
+                    ),
+                  ),
                 ),
               ),
             ],
@@ -461,264 +1089,467 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
     required String caption,
     required String? photoBase64,
     required String? videoUrl,
+    String postedDate = '',
   }) {
-    final bool hasImage = photoBase64 != null && photoBase64.isNotEmpty;
-    final bool hasVideoUrl = videoUrl != null && videoUrl.isNotEmpty;
+    final String trimmedPhoto = (photoBase64 ?? '').trim();
+    final String trimmedVideoUrl = (videoUrl ?? '').trim();
+    final bool hasImage = trimmedPhoto.isNotEmpty;
+    final bool hasVideoUrl = trimmedVideoUrl.isNotEmpty;
     final bool isInstagramReel =
-        hasVideoUrl && videoUrl.toLowerCase().contains('instagram.com');
+        hasVideoUrl && trimmedVideoUrl.toLowerCase().contains('instagram.com');
+    final bool isUploadedVideo =
+        hasVideoUrl && trimmedVideoUrl.contains('firebasestorage.googleapis.com');
+
+    Uint8List? imageBytes;
+    if (hasImage) {
+      try {
+        final cleaned = trimmedPhoto.contains(',')
+            ? trimmedPhoto.split(',').last
+            : trimmedPhoto;
+        imageBytes = base64Decode(cleaned);
+      } catch (_) {
+        imageBytes = null;
+      }
+    }
+
+    Future<void> openVideoLink() async {
+      final Uri? uri = Uri.tryParse(trimmedVideoUrl);
+      if (uri == null) {
+        if (context.mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Invalid video link.')),
+          );
+        }
+        return;
+      }
+
+      try {
+        final bool launched = await launchUrl(
+          uri,
+          mode: kIsWeb
+              ? LaunchMode.platformDefault
+              : LaunchMode.externalApplication,
+        );
+        if (!launched && context.mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Could not open video: $trimmedVideoUrl')),
+          );
+        }
+      } catch (_) {
+        if (context.mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Could not open video: $trimmedVideoUrl')),
+          );
+        }
+      }
+    }
 
     showDialog(
       context: context,
       builder: (modalCtx) => Dialog(
-        backgroundColor: Colors.transparent,
-        insetPadding: const EdgeInsets.all(16),
+        backgroundColor: kWarmCream,
+        insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 24),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(20),
+        ),
         child: Container(
           constraints: const BoxConstraints(maxWidth: 550),
-          decoration: BoxDecoration(
-            color: kWarmCream,
-            borderRadius: BorderRadius.circular(20),
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(20, 16, 12, 12),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    Expanded(
-                      child: Text(
-                        title,
-                        style: GoogleFonts.sourceSans3(
-                          fontSize: 18,
-                          fontWeight: FontWeight.bold,
-                          color: kDeepOlive,
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 14, 10, 10),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              title,
+                              style: GoogleFonts.sourceSans3(
+                                fontSize: 19,
+                                fontWeight: FontWeight.bold,
+                                color: kDeepOlive,
+                              ),
+                            ),
+                            if (postedDate.isNotEmpty) ...[
+                              const SizedBox(height: 2),
+                              Text(
+                                'Posted on $postedDate',
+                                style: GoogleFonts.sourceSans3(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                  color: kDeepOlive.withOpacity(0.55),
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
+                      IconButton(
+                        icon: const Icon(Icons.close, color: kDeepOlive),
+                        onPressed: () => Navigator.pop(modalCtx),
+                      ),
+                    ],
+                  ),
+                ),
+                if (hasImage)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 16),
+                    child: imageBytes != null
+                        ? GestureDetector(
+                            onTap: () => _openFullScreenPhoto(imageBytes!),
+                            child: Center(
+                              child: ClipRRect(
+                                borderRadius: BorderRadius.circular(14),
+                                child: ConstrainedBox(
+                                  constraints: BoxConstraints(
+                                    maxHeight:
+                                        MediaQuery.of(context).size.height * 0.62,
+                                  ),
+                                  child: Image.memory(
+                                    imageBytes,
+                                    fit: BoxFit.contain,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          )
+                        : Container(
+                            height: 180,
+                            decoration: BoxDecoration(
+                              color: kDeepOlive.withOpacity(0.08),
+                              borderRadius: BorderRadius.circular(14),
+                            ),
+                            child: const Center(
+                              child: Icon(
+                                Icons.broken_image,
+                                color: kDeepOlive,
+                                size: 48,
+                              ),
+                            ),
+                          ),
+                  )
+                else if (hasVideoUrl)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 16),
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(14),
+                      child: Container(
+                        width: double.infinity,
+                        color: kDeepOlive,
+                        padding: const EdgeInsets.all(24.0),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            InkWell(
+                              onTap: openVideoLink,
+                              borderRadius: BorderRadius.circular(50),
+                              child: Container(
+                                padding: const EdgeInsets.all(16),
+                                decoration: BoxDecoration(
+                                  color: isInstagramReel
+                                      ? Colors.pink.shade700
+                                      : kTerracotta,
+                                  shape: BoxShape.circle,
+                                ),
+                                child: Icon(
+                                  isInstagramReel
+                                      ? Icons.camera_alt_outlined
+                                      : Icons.play_arrow_rounded,
+                                  color: Colors.white,
+                                  size: 40,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(height: 16),
+                            Text(
+                              isInstagramReel
+                                  ? 'Instagram Reel'
+                                  : 'Class Highlight Video',
+                              style: GoogleFonts.sourceSans3(
+                                color: kWarmCream,
+                                fontWeight: FontWeight.bold,
+                                fontSize: 18,
+                              ),
+                            ),
+                            const SizedBox(height: 6),
+                            Text(
+                              isUploadedVideo
+                                  ? 'Uploaded class clip • Tap below to play'
+                                  : trimmedVideoUrl,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              textAlign: TextAlign.center,
+                              style: GoogleFonts.sourceSans3(
+                                color: kWarmCream.withOpacity(0.75),
+                                fontSize: 12.5,
+                              ),
+                            ),
+                            const SizedBox(height: 20),
+                            ElevatedButton.icon(
+                              style: ElevatedButton.styleFrom(
+                                backgroundColor: isInstagramReel
+                                    ? Colors.pink.shade600
+                                    : kTerracotta,
+                                foregroundColor: Colors.white,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 22,
+                                  vertical: 12,
+                                ),
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(30),
+                                ),
+                              ),
+                              icon: Icon(
+                                isUploadedVideo
+                                    ? Icons.play_circle_fill_rounded
+                                    : Icons.open_in_new,
+                                size: 18,
+                              ),
+                              label: Text(
+                                isInstagramReel
+                                    ? 'Open Reel on Instagram'
+                                    : (isUploadedVideo
+                                        ? 'Play Class Video'
+                                        : 'Watch Video'),
+                                style: GoogleFonts.sourceSans3(
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                              onPressed: openVideoLink,
+                            ),
+                          ],
                         ),
                       ),
                     ),
-                    IconButton(
-                      icon: const Icon(Icons.close, color: kDeepOlive),
-                      onPressed: () => Navigator.pop(modalCtx),
+                  )
+                else
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 16),
+                    child: Container(
+                      height: 160,
+                      decoration: BoxDecoration(
+                        color: kDeepOlive.withOpacity(0.08),
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                      child: Center(
+                        child: Icon(
+                          Icons.movie_outlined,
+                          color: kDeepOlive.withOpacity(0.45),
+                          size: 48,
+                        ),
+                      ),
                     ),
-                  ],
-                ),
-              ),
-              Flexible(
-                child: ClipRRect(
-                  borderRadius: const BorderRadius.vertical(top: Radius.circular(8)),
-                  child: Container(
-                    constraints: const BoxConstraints(maxHeight: 400),
-                    color: Colors.black,
-                    width: double.infinity,
-                    child: hasImage
-                        ? Image.memory(
-                            base64Decode(
-                              photoBase64.contains(',')
-                                  ? photoBase64.split(',').last
-                                  : photoBase64,
+                  ),
+                if (caption.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(20, 14, 20, 12),
+                    child: Text(
+                      caption,
+                      style: GoogleFonts.sourceSans3(
+                        fontSize: 15,
+                        height: 1.45,
+                        color: kDeepOlive.withOpacity(0.85),
+                      ),
+                    ),
+                  ),
+                if (imageBytes != null || hasVideoUrl)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(20, 4, 20, 20),
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.end,
+                      children: [
+                        if (imageBytes != null)
+                          ElevatedButton.icon(
+                            onPressed: () =>
+                                _downloadPhotoBytes(imageBytes!, title: title),
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: kTerracotta,
+                              foregroundColor: Colors.white,
+                              elevation: 0,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 16,
+                                vertical: 10,
+                              ),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(12),
+                              ),
                             ),
-                            fit: BoxFit.contain,
-                            errorBuilder: (_, __, ___) => const Center(
-                              child: Icon(Icons.broken_image,
-                                  color: Colors.white, size: 48),
+                            icon: const Icon(Icons.download_rounded, size: 18),
+                            label: Text(
+                              'Download Photo',
+                              style: GoogleFonts.sourceSans3(
+                                fontWeight: FontWeight.bold,
+                                fontSize: 14,
+                              ),
                             ),
                           )
-                        : hasVideoUrl
-                            ? Center(
-                                child: Padding(
-                                  padding: const EdgeInsets.all(24.0),
-                                  child: Column(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      Container(
-                                        padding: const EdgeInsets.all(16),
-                                        decoration: BoxDecoration(
-                                          color: isInstagramReel
-                                              ? Colors.pink.shade700
-                                              : kTerracotta,
-                                          shape: BoxShape.circle,
-                                        ),
-                                        child: Icon(
-                                          isInstagramReel
-                                              ? Icons.camera_alt_outlined
-                                              : Icons.play_arrow_rounded,
-                                          color: Colors.white,
-                                          size: 40,
-                                        ),
-                                      ),
-                                      const SizedBox(height: 16),
-                                      Text(
-                                        isInstagramReel
-                                            ? 'Instagram Reel'
-                                            : 'Watch Class Video',
-                                        style: GoogleFonts.sourceSans3(
-                                          color: Colors.white,
-                                          fontWeight: FontWeight.bold,
-                                          fontSize: 18,
-                                        ),
-                                      ),
-                                      const SizedBox(height: 6),
-                                      Text(
-                                        videoUrl,
-                                        maxLines: 2,
-                                        overflow: TextOverflow.ellipsis,
-                                        textAlign: TextAlign.center,
-                                        style: GoogleFonts.sourceSans3(
-                                          color: Colors.white70,
-                                          fontSize: 12,
-                                        ),
-                                      ),
-                                      const SizedBox(height: 20),
-                                      ElevatedButton.icon(
-                                        style: ElevatedButton.styleFrom(
-                                          backgroundColor: isInstagramReel
-                                              ? Colors.pink.shade600
-                                              : kTerracotta,
-                                          foregroundColor: Colors.white,
-                                          padding: const EdgeInsets.symmetric(
-                                              horizontal: 20, vertical: 12),
-                                          shape: RoundedRectangleBorder(
-                                            borderRadius: BorderRadius.circular(30),
-                                          ),
-                                        ),
-                                        icon: const Icon(Icons.open_in_new, size: 18),
-                                        label: Text(
-                                          isInstagramReel
-                                              ? 'Open Reel on Instagram'
-                                              : 'Watch Video',
-                                          style: GoogleFonts.sourceSans3(
-                                            fontWeight: FontWeight.bold,
-                                          ),
-                                        ),
-                                        onPressed: () async {
-                                          final Uri uri = Uri.parse(videoUrl);
-                                          if (await canLaunchUrl(uri)) {
-                                            await launchUrl(uri,
-                                                mode: LaunchMode.externalApplication);
-                                          } else {
-                                            if (context.mounted) {
-                                              ScaffoldMessenger.of(context)
-                                                  .showSnackBar(
-                                                SnackBar(
-                                                  content: Text(
-                                                      'Could not open link: $videoUrl'),
-                                                ),
-                                              );
-                                            }
-                                          }
-                                        },
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              )
-                            : const Center(
-                                child: Icon(Icons.movie_outlined,
-                                    color: Colors.white54, size: 48),
+                        else if (hasVideoUrl)
+                          OutlinedButton.icon(
+                            onPressed: () =>
+                                _downloadOrOpenVideo(trimmedVideoUrl),
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: kDeepOlive,
+                              side: BorderSide(
+                                color: kDeepOlive.withOpacity(0.3),
                               ),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 16,
+                                vertical: 10,
+                              ),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(12),
+                              ),
+                            ),
+                            icon: const Icon(Icons.download_rounded, size: 18),
+                            label: Text(
+                              isInstagramReel
+                                  ? 'Open / Download Reel'
+                                  : 'Open / Download Video',
+                              style: GoogleFonts.sourceSans3(
+                                fontWeight: FontWeight.bold,
+                                fontSize: 14,
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  )
+                else
+                  const SizedBox(height: 18),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  String _sanitizeFileName(String input) {
+    final cleaned = input
+        .toLowerCase()
+        .replaceAll(RegExp(r'[^a-z0-9]+'), '_')
+        .replaceAll(RegExp(r'^_+|_+$'), '');
+    return cleaned.isEmpty ? 'class_moment' : cleaned;
+  }
+
+  Future<void> _downloadPhotoBytes(
+    Uint8List bytes, {
+    required String title,
+  }) async {
+    final fileName = '${_sanitizeFileName(title)}.jpg';
+    if (kIsWeb) {
+      final dataUri = Uri.dataFromBytes(bytes, mimeType: 'image/jpeg');
+      final launched = await launchUrl(
+        dataUri,
+        mode: LaunchMode.platformDefault,
+      );
+      if (!launched && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Tap and hold the image to save $fileName.'),
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+      }
+      return;
+    }
+
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Tap the photo to view full screen and save ($fileName).'),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+    }
+  }
+
+  Future<void> _downloadOrOpenVideo(String videoUrl) async {
+    final Uri? uri = Uri.tryParse(videoUrl.trim());
+    if (uri == null) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Invalid video link.')),
+        );
+      }
+      return;
+    }
+
+    try {
+      final bool launched = await launchUrl(
+        uri,
+        mode: kIsWeb
+            ? LaunchMode.platformDefault
+            : LaunchMode.externalApplication,
+      );
+      if (!launched && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not open video: $videoUrl')),
+        );
+      }
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not open video: $videoUrl')),
+        );
+      }
+    }
+  }
+
+  void _openFullScreenPhoto(Uint8List imageBytes) {
+    showDialog(
+      context: context,
+      barrierColor: Colors.black.withOpacity(0.92),
+      builder: (fullCtx) => Dialog(
+        backgroundColor: Colors.transparent,
+        insetPadding: EdgeInsets.zero,
+        child: Stack(
+          children: [
+            Positioned.fill(
+              child: InteractiveViewer(
+                minScale: 1.0,
+                maxScale: 4.0,
+                child: Center(
+                  child: Image.memory(
+                    imageBytes,
+                    fit: BoxFit.contain,
                   ),
                 ),
               ),
-              if (caption.isNotEmpty)
-                Padding(
-                  padding: const EdgeInsets.all(16.0),
-                  child: Text(
-                    caption,
-                    style: GoogleFonts.sourceSans3(
-                      fontSize: 14,
-                      color: kDeepOlive.withOpacity(0.85),
-                    ),
-                  ),
-                ),
-            ],
-          ),
+            ),
+            Positioned(
+              top: 40,
+              right: 16,
+              child: IconButton(
+                icon: const Icon(Icons.close, color: Colors.white, size: 28),
+                onPressed: () => Navigator.pop(fullCtx),
+              ),
+            ),
+          ],
         ),
       ),
     );
   }
 
-  void _showDeleteConfirmationDialog(BuildContext dialogContext, String childId, String childName) {
-    showDialog(
-      context: dialogContext,
-      builder: (confirmCtx) => AlertDialog(
-        backgroundColor: kWarmCream,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-        title: Text(
-          'Delete Warrior Profile',
-          style: GoogleFonts.sourceSans3(
-            fontWeight: FontWeight.bold,
-            color: Colors.red.shade800,
-          ),
-        ),
-        content: Text(
-          'Are you sure you want to delete $childName\'s profile? This action cannot be undone.',
-          style: GoogleFonts.sourceSans3(
-            color: kDeepOlive,
-            fontSize: 14,
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(confirmCtx),
-            child: Text(
-              'Cancel',
-              style: GoogleFonts.sourceSans3(color: kDeepOlive),
-            ),
-          ),
-          ElevatedButton(
-            style: ElevatedButton.styleFrom(
-              backgroundColor: Colors.red.shade700,
-              foregroundColor: Colors.white,
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-            ),
-            onPressed: () async {
-              Navigator.pop(confirmCtx);
-              try {
-                await _firestore.collection('children').doc(childId).delete();
-                if (mounted) {
-                  setState(() {
-                    if (_selectedChildId == childId) {
-                      _selectedChildId = null;
-                    }
-                  });
-                }
-                if (dialogContext.mounted) {
-                  Navigator.pop(dialogContext);
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(
-                      content: Text('$childName\'s profile has been deleted.'),
-                      backgroundColor: Colors.red.shade800,
-                      behavior: SnackBarBehavior.floating,
-                    ),
-                  );
-                }
-              } catch (e) {
-                if (dialogContext.mounted) {
-                  ScaffoldMessenger.of(dialogContext).showSnackBar(
-                    SnackBar(
-                      content: Text('Failed to delete warrior: $e'),
-                      backgroundColor: Colors.red,
-                    ),
-                  );
-                }
-              }
-            },
-            child: const Text('Delete'),
-          ),
-        ],
-      ),
-    );
-  }
-
+  
   void _showEditWarriorDialog({
     required String childId,
     required String currentName,
-    required dynamic currentAge,
+    required dynamic dateOfBirth,
     required String? currentPhotoBase64,
   }) {
     final nameController = TextEditingController(text: currentName);
-    final ageController = TextEditingController(text: currentAge?.toString() ?? '');
+    final DateTime? parsedDob = _parseDateOfBirth(dateOfBirth);
+    final String dobDisplayText = parsedDob != null
+        ? DateFormat('MMM d, yyyy').format(parsedDob)
+        : 'Not set';
     String? updatedBase64 = currentPhotoBase64;
     bool isSaving = false;
 
@@ -818,13 +1649,6 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
                     color: kDeepOlive,
                   ),
                 ),
-                IconButton(
-                  icon: Icon(Icons.delete_outline_rounded, color: Colors.red.shade700),
-                  tooltip: 'Delete Warrior',
-                  onPressed: isSaving
-                      ? null
-                      : () => _showDeleteConfirmationDialog(dialogCtx, childId, currentName),
-                ),
               ],
             ),
             content: SingleChildScrollView(
@@ -888,20 +1712,31 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
                     ),
                   ),
                   const SizedBox(height: 14),
-                  TextField(
-                    controller: ageController,
-                    enabled: !isSaving,
-                    keyboardType: TextInputType.number,
+                  InputDecorator(
                     decoration: InputDecoration(
-                      labelText: 'Age',
-                      labelStyle: GoogleFonts.sourceSans3(color: kDeepOlive),
-                      focusedBorder: OutlineInputBorder(
-                        borderSide: const BorderSide(color: kTerracotta, width: 2),
-                        borderRadius: BorderRadius.circular(12),
+                      labelText: 'Date of Birth',
+                      labelStyle: GoogleFonts.sourceSans3(color: kDeepOlive.withOpacity(0.7)),
+                      filled: true,
+                      fillColor: kDeepOlive.withOpacity(0.05),
+                      suffixIcon: Icon(
+                        Icons.lock_outline_rounded,
+                        size: 18,
+                        color: kDeepOlive.withOpacity(0.5),
                       ),
                       enabledBorder: OutlineInputBorder(
-                        borderSide: BorderSide(color: kDeepOlive.withOpacity(0.3)),
+                        borderSide: BorderSide(color: kDeepOlive.withOpacity(0.2)),
                         borderRadius: BorderRadius.circular(12),
+                      ),
+                      focusedBorder: OutlineInputBorder(
+                        borderSide: BorderSide(color: kDeepOlive.withOpacity(0.2)),
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                    ),
+                    child: Text(
+                      dobDisplayText,
+                      style: GoogleFonts.sourceSans3(
+                        fontSize: 15,
+                        color: kDeepOlive.withOpacity(0.75),
                       ),
                     ),
                   ),
@@ -929,7 +1764,6 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
                     ? null
                     : () async {
                         final newName = nameController.text.trim();
-                        final newAge = int.tryParse(ageController.text.trim()) ?? 0;
 
                         if (newName.isNotEmpty) {
                           setDialogState(() {
@@ -939,7 +1773,6 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
                           try {
                             await _firestore.collection('children').doc(childId).update({
                               'name': newName,
-                              'age': newAge,
                               'photoBase64': updatedBase64 ?? '',
                               'photoUrl': updatedBase64 ?? '',
                               'updatedAt': FieldValue.serverTimestamp(),
@@ -986,17 +1819,198 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
       ),
     );
   }
+  
 
-  void _showAddChildDialog() {
+  DateTime? _parseDateOfBirth(dynamic raw) {
+    if (raw == null) return null;
+    if (raw is Timestamp) return raw.toDate();
+    if (raw is DateTime) return raw;
+    if (raw is String) return DateTime.tryParse(raw);
+    return null;
+  }
+
+  static int _calculateAgeFromDob(DateTime dob, {DateTime? now}) {
+    final current = now ?? DateTime.now();
+    int age = current.year - dob.year;
+    final bool hasHadBirthdayThisYear =
+        (current.month > dob.month) ||
+        (current.month == dob.month && current.day >= dob.day);
+    if (!hasHadBirthdayThisYear) {
+      age--;
+    }
+    return age < 0 ? 0 : age;
+  }
+
+  bool _isWarriorBirthdayToday(Map<String, dynamic> childData, {DateTime? now}) {
+    final dob = _parseDateOfBirth(childData['dateOfBirth'] ?? childData['dob']);
+    if (dob == null) return false;
+    final current = now ?? DateTime.now();
+    return current.month == dob.month && current.day == dob.day;
+  }
+
+  Future<void> _syncWarriorAgeIfBirthdayPassed({
+    required String childId,
+    required Map<String, dynamic> childData,
+  }) async {
+    final dob = _parseDateOfBirth(childData['dateOfBirth'] ?? childData['dob']);
+    if (dob == null) return;
+
+    final computedAge = _calculateAgeFromDob(dob);
+    final storedAge = int.tryParse('${childData['age'] ?? -1}') ?? -1;
+
+    if (computedAge != storedAge) {
+      try {
+        await _firestore.collection('children').doc(childId).update({
+          'age': computedAge,
+        });
+      } catch (e) {
+        debugPrint('Failed to sync age for warrior $childId: $e');
+      }
+    }
+  }
+
+  void _showAddChildDialog() => _openAddChildDialog(context);
+
+  static void _openAddChildDialog(BuildContext context) {
+    final auth = FirebaseAuth.instance;
+    final firestore = FirebaseFirestore.instance;
     final nameController = TextEditingController();
-    final ageController = TextEditingController();
+    DateTime? selectedDob;
     bool isSubmitting = false;
+    String? selectedPhotoBase64;
+    Uint8List? selectedPhotoBytes;
+    String errorMessage = '';
 
     showDialog(
       context: context,
       barrierDismissible: !isSubmitting,
       builder: (dialogContext) => StatefulBuilder(
         builder: (context, setDialogState) {
+          Future<void> pickDateOfBirth() async {
+            if (isSubmitting) return;
+            final now = DateTime.now();
+            final initialDate = selectedDob ?? DateTime(now.year - 8, now.month, now.day);
+
+            final picked = await showDatePicker(
+              context: dialogContext,
+              initialDate: initialDate.isAfter(now) ? now : initialDate,
+              firstDate: DateTime(now.year - 25, 1, 1),
+              lastDate: now,
+              builder: (pickerContext, child) {
+                return Theme(
+                  data: Theme.of(pickerContext).copyWith(
+                    colorScheme: Theme.of(pickerContext).colorScheme.copyWith(
+                          primary: kTerracotta,
+                          onPrimary: Colors.white,
+                          surface: kWarmCream,
+                          onSurface: kDeepOlive,
+                        ),
+                  ),
+                  child: child!,
+                );
+              },
+            );
+
+            if (picked != null && dialogContext.mounted) {
+              setDialogState(() {
+                selectedDob = DateTime(picked.year, picked.month, picked.day);
+                errorMessage = '';
+              });
+            }
+          }
+
+          Future<void> pickAndCropChildImage(ImageSource source) async {
+            try {
+              final ImagePicker picker = ImagePicker();
+              final XFile? pickedFile = await picker.pickImage(
+                source: source,
+                maxWidth: 512,
+                maxHeight: 512,
+                imageQuality: 80,
+              );
+
+              if (pickedFile == null) return;
+
+              final Uint8List rawBytes = await pickedFile.readAsBytes();
+
+              if (!dialogContext.mounted) return;
+
+              final Uint8List? croppedBytes = await showDialog<Uint8List>(
+                context: dialogContext,
+                builder: (_) => _NativeCropDialog(imageBytes: rawBytes),
+              );
+
+              if (croppedBytes != null && dialogContext.mounted) {
+                final base64String = base64Encode(croppedBytes);
+                setDialogState(() {
+                  selectedPhotoBytes = croppedBytes;
+                  selectedPhotoBase64 = base64String;
+                  errorMessage = '';
+                });
+              }
+            } catch (e) {
+              if (dialogContext.mounted) {
+                setDialogState(() {
+                  errorMessage = 'Error picking or cropping image: $e';
+                });
+              }
+            }
+          }
+
+          void showChildImageSourceSheet() {
+            showModalBottomSheet(
+              context: dialogContext,
+              backgroundColor: kWarmCream,
+              shape: const RoundedRectangleBorder(
+                borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+              ),
+              builder: (sheetCtx) => SafeArea(
+                child: Wrap(
+                  children: [
+                    ListTile(
+                      leading: const Icon(
+                        Icons.photo_library_outlined,
+                        color: kDeepOlive,
+                      ),
+                      title: Text(
+                        'Choose from Gallery',
+                        style: GoogleFonts.sourceSans3(
+                          color: kDeepOlive,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                      onTap: () {
+                        Navigator.pop(sheetCtx);
+                        pickAndCropChildImage(ImageSource.gallery);
+                      },
+                    ),
+                    ListTile(
+                      leading: const Icon(
+                        Icons.camera_alt_outlined,
+                        color: kDeepOlive,
+                      ),
+                      title: Text(
+                        'Take a Photo',
+                        style: GoogleFonts.sourceSans3(
+                          color: kDeepOlive,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                      onTap: () {
+                        Navigator.pop(sheetCtx);
+                        pickAndCropChildImage(ImageSource.camera);
+                      },
+                    ),
+                  ],
+                ),
+              ),
+            );
+          }
+
+          final String dobLabel = selectedDob == null
+              ? 'Select Date of Birth'
+              : DateFormat('MMM d, yyyy').format(selectedDob!);
+
           return AlertDialog(
             backgroundColor: kWarmCream,
             title: Text(
@@ -1006,36 +2020,112 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
                 fontWeight: FontWeight.bold,
               ),
             ),
-            content: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                TextField(
-                  controller: nameController,
-                  enabled: !isSubmitting,
-                  decoration: const InputDecoration(
-                    labelText: 'Child Name',
-                    hintText: 'Enter name',
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  GestureDetector(
+                    onTap: isSubmitting ? null : showChildImageSourceSheet,
+                    child: Stack(
+                      alignment: Alignment.bottomRight,
+                      children: [
+                        CircleAvatar(
+                          radius: 36,
+                          backgroundColor: kDeepOlive.withOpacity(0.2),
+                          backgroundImage: selectedPhotoBytes != null
+                              ? MemoryImage(selectedPhotoBytes!)
+                              : null,
+                          child: selectedPhotoBytes == null
+                              ? Icon(Icons.person, size: 40, color: kDeepOlive)
+                              : null,
+                        ),
+                        CircleAvatar(
+                          radius: 14,
+                          backgroundColor: kTerracotta,
+                          child: const Icon(
+                            Icons.camera_alt,
+                            size: 14,
+                            color: Colors.white,
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: ageController,
-                  enabled: !isSubmitting,
-                  keyboardType: TextInputType.number,
-                  decoration: const InputDecoration(
-                    labelText: 'Age',
-                    hintText: 'Enter age',
+                  const SizedBox(height: 6),
+                  Text(
+                    selectedPhotoBytes == null
+                        ? 'Tap to add profile picture'
+                        : 'Tap to change or re-crop picture',
+                    style: GoogleFonts.sourceSans3(
+                      fontSize: 12,
+                      color: kDeepOlive.withOpacity(0.7),
+                    ),
                   ),
-                ),
-              ],
+                  const SizedBox(height: 16),
+                  TextField(
+                    controller: nameController,
+                    enabled: !isSubmitting,
+                    decoration: const InputDecoration(
+                      labelText: 'Child Name',
+                      hintText: 'Enter name',
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  InkWell(
+                    onTap: isSubmitting ? null : pickDateOfBirth,
+                    borderRadius: BorderRadius.circular(12),
+                    child: InputDecorator(
+                      decoration: InputDecoration(
+                        labelText: 'Date of Birth',
+                        suffixIcon: Icon(
+                          Icons.calendar_today_rounded,
+                          color: kDeepOlive.withOpacity(0.7),
+                          size: 20,
+                        ),
+                        enabledBorder: OutlineInputBorder(
+                          borderSide: BorderSide(color: kDeepOlive.withOpacity(0.3)),
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        focusedBorder: OutlineInputBorder(
+                          borderSide: const BorderSide(color: kTerracotta, width: 2),
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                      ),
+                      child: Text(
+                        dobLabel,
+                        style: GoogleFonts.sourceSans3(
+                          fontSize: 15,
+                          color: selectedDob == null
+                              ? kDeepOlive.withOpacity(0.5)
+                              : kDeepOlive,
+                        ),
+                      ),
+                    ),
+                  ),
+                  if (errorMessage.isNotEmpty) ...[
+                    const SizedBox(height: 14),
+                    Text(
+                      errorMessage,
+                      style: GoogleFonts.sourceSans3(
+                        color: Colors.red,
+                        fontSize: 13,
+                        fontWeight: FontWeight.bold,
+                      ),
+                      textAlign: TextAlign.center,
+                    ),
+                  ],
+                ],
+              ),
             ),
             actions: [
               TextButton(
-                onPressed: isSubmitting ? null : () => Navigator.pop(dialogContext),
+                onPressed:
+                    isSubmitting ? null : () => Navigator.pop(dialogContext),
                 child: Text(
                   'Cancel',
                   style: GoogleFonts.sourceSans3(
-                    color: isSubmitting ? kDeepOlive.withOpacity(0.3) : kDeepOlive,
+                    color:
+                        isSubmitting ? kDeepOlive.withOpacity(0.3) : kDeepOlive,
                   ),
                 ),
               ),
@@ -1044,16 +2134,33 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
                     ? null
                     : () async {
                         final name = nameController.text.trim();
-                        final age = int.tryParse(ageController.text.trim()) ?? 0;
-                        final user = _auth.currentUser;
+                        final now = DateTime.now();
 
-                        if (name.isNotEmpty && user != null) {
+                        if (name.isEmpty ||
+                            selectedDob == null ||
+                            selectedDob!.isAfter(now) ||
+                            selectedPhotoBase64 == null) {
+                          setDialogState(() {
+                            errorMessage = 'Please fill all the information';
+                          });
+                          return;
+                        }
+
+                        final calculatedAge =
+                            _calculateAgeFromDob(selectedDob!, now: now);
+
+                        final user = auth.currentUser;
+                        if (user != null) {
                           setDialogState(() {
                             isSubmitting = true;
+                            errorMessage = '';
                           });
 
                           try {
-                            final parentDoc = await _firestore.collection('users').doc(user.uid).get();
+                            final parentDoc = await firestore
+                                .collection('users')
+                                .doc(user.uid)
+                                .get();
                             final parentData = parentDoc.data();
 
                             String parentName = user.displayName ?? '';
@@ -1061,13 +2168,17 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
                               parentName = parentData?['name'] ?? 'Parent';
                             }
 
-                            final String parentPhone = parentData?['parentPhone'] ??
-                                parentData?['phone'] ??
-                                parentData?['phoneNumber'] ??
-                                user.phoneNumber ??
-                                '';
+                            final String parentPhone =
+                                parentData?['parentPhone'] ??
+                                    parentData?['phone'] ??
+                                    parentData?['phoneNumber'] ??
+                                    user.phoneNumber ??
+                                    '';
 
-                            final childDocRef = _firestore.collection('children').doc();
+                            final childDocRef =
+                                firestore.collection('children').doc();
+                            final String parentBranch =
+                                parentData?['branch'] ?? '';
 
                             await childDocRef.set({
                               'id': childDocRef.id,
@@ -1075,21 +2186,29 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
                               'parentName': parentName,
                               'parentPhone': parentPhone,
                               'name': name,
-                              'age': age,
+                              'dateOfBirth': Timestamp.fromDate(selectedDob!),
+                              'age': calculatedAge,
+                              'branch': parentBranch,
                               'feeStatus': 'due',
                               'status': 'pending_coach_approval',
-                              'currentCodeId': 'code_1',
+                              'currentCodeId': 'HrrpiYZBTzVGcipe9CSk',
+                              'level': 1,
+                              'lastSeenParentLevel': 1,
                               'codesCompleted': [],
                               'trophiesEarned': [],
+                              'photoBase64': selectedPhotoBase64,
                               'lastActive': FieldValue.serverTimestamp(),
                               'createdAt': FieldValue.serverTimestamp(),
                             });
 
-                            if (mounted) {
+                            if (dialogContext.mounted) {
                               Navigator.pop(dialogContext);
+                            }
+                            if (context.mounted) {
                               ScaffoldMessenger.of(context).showSnackBar(
                                 const SnackBar(
-                                  content: Text('Warrior registered! Awaiting coach approval.'),
+                                  content: Text(
+                                      'Warrior registered! Awaiting coach approval.'),
                                   backgroundColor: kDeepOlive,
                                 ),
                               );
@@ -1098,13 +2217,8 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
                             if (dialogContext.mounted) {
                               setDialogState(() {
                                 isSubmitting = false;
+                                errorMessage = 'Failed to add warrior: $e';
                               });
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                SnackBar(
-                                  content: Text('Failed to add warrior: $e'),
-                                  backgroundColor: Colors.red,
-                                ),
-                              );
                             }
                           }
                         }
@@ -1112,7 +2226,8 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
                 style: ElevatedButton.styleFrom(
                   backgroundColor: kTerracotta,
                   foregroundColor: kWarmCream,
-                  padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
                   disabledBackgroundColor: kTerracotta.withOpacity(0.6),
                 ),
                 child: isSubmitting
@@ -1143,6 +2258,46 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
         backgroundColor: kWarmCream,
         elevation: 0,
         iconTheme: const IconThemeData(color: kDeepOlive),
+        leading: IconButton(
+          tooltip: 'Jr. Warriors Instagram',
+          onPressed: () async {
+            final Uri igUri = Uri.parse('https://www.instagram.com/jr.warriorpk');
+            try {
+              if (await canLaunchUrl(igUri)) {
+                await launchUrl(igUri, mode: LaunchMode.externalApplication);
+              } else {
+                if (context.mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(content: Text('Could not open Instagram link')),
+                  );
+                }
+              }
+            } catch (e) {
+              if (context.mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(content: Text('Error launching Instagram: $e')),
+                );
+              }
+            }
+          },
+          icon: SizedBox(
+            width: 32,
+            height: 32,
+            child: Image.asset(
+              'assets/images/instagram_logo.png',
+              fit: BoxFit.contain,
+              filterQuality: FilterQuality.high,
+              isAntiAlias: true,
+              errorBuilder: (context, error, stackTrace) {
+                return const Icon(
+                  Icons.camera_alt_outlined,
+                  color: kTerracotta,
+                  size: 22,
+                );
+              },
+            ),
+          ),
+        ),
         title: Text(
           'Parent Dashboard',
           style: GoogleFonts.sourceSans3(
@@ -1151,48 +2306,101 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
           ),
         ),
         actions: [
-          StreamBuilder<QuerySnapshot>(
-            stream: _firestore
-                .collection('notices')
-                .orderBy('createdAt', descending: true)
-                .snapshots(),
-            builder: (context, snapshot) {
-              final notices = (snapshot.hasData && snapshot.data!.docs.isNotEmpty)
-                  ? snapshot.data!.docs
-                      .map((d) => Notice.fromMap(d.id, d.data() as Map<String, dynamic>))
-                      .toList()
-                  : <Notice>[];
+          StreamBuilder<DocumentSnapshot>(
+            stream: () {
+              if (user == null) {
+                _activeUserId = null;
+                _userDocStream = null;
+                return const Stream<DocumentSnapshot>.empty();
+              }
+              if (_activeUserId != user.uid || _userDocStream == null) {
+                _activeUserId = user.uid;
+                _userDocStream =
+                    _firestore.collection('users').doc(user.uid).snapshots();
+              }
+              return _userDocStream!;
+            }(),
+            builder: (context, userSnapshot) {
+              final userData =
+                  userSnapshot.data?.data() as Map<String, dynamic>?;
+              final Timestamp? firestoreSeenTs =
+                  userData?['lastNotificationsSeenAt'] as Timestamp?;
+              final DateTime? firestoreSeen = firestoreSeenTs?.toDate();
 
-              return Stack(
-                alignment: Alignment.center,
-                children: [
-                  IconButton(
-                    icon: const Icon(Icons.notifications_none_rounded, color: kDeepOlive, size: 26),
-                    onPressed: () => _openNotificationsFeed(notices),
-                  ),
-                  if (notices.isNotEmpty)
-                    Positioned(
-                      top: 10,
-                      right: 10,
-                      child: Container(
-                        padding: const EdgeInsets.all(4),
-                        decoration: const BoxDecoration(
-                          color: kTerracotta,
-                          shape: BoxShape.circle,
+              DateTime? effectiveLastSeen = firestoreSeen;
+              if (_localLastNotificationsSeenAt != null &&
+                  (effectiveLastSeen == null ||
+                      _localLastNotificationsSeenAt!.isAfter(effectiveLastSeen))) {
+                effectiveLastSeen = _localLastNotificationsSeenAt;
+              }
+
+              return StreamBuilder<QuerySnapshot>(
+                stream: _noticesStream,
+                builder: (context, snapshot) {
+                  final notices =
+                      (snapshot.hasData && snapshot.data!.docs.isNotEmpty)
+                          ? snapshot.data!.docs
+                              .map((d) => Notice.fromMap(
+                                  d.id, d.data() as Map<String, dynamic>))
+                              .toList()
+                          : <Notice>[];
+
+                  final int unreadCount = notices.where((n) {
+                    if (effectiveLastSeen == null) return true;
+                    if (n.createdAt == null) return false;
+                    return n.createdAt!.isAfter(effectiveLastSeen);
+                  }).length;
+
+                  return Stack(
+                    alignment: Alignment.center,
+                    children: [
+                      IconButton(
+                        icon: const Icon(
+                          Icons.notifications_none_rounded,
+                          color: kDeepOlive,
+                          size: 26,
                         ),
-                        constraints: const BoxConstraints(minWidth: 16, minHeight: 16),
-                        child: Text(
-                          '${notices.length}',
-                          style: GoogleFonts.sourceSans3(
-                            color: Colors.white,
-                            fontSize: 10,
-                            fontWeight: FontWeight.bold,
-                          ),
-                          textAlign: TextAlign.center,
-                        ),
+                        onPressed: () => _openNotificationsFeed(notices),
                       ),
-                    ),
-                ],
+                      if (unreadCount > 0)
+                        Positioned(
+                          top: 8,
+                          right: 8,
+                          child: IgnorePointer(
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 5,
+                                vertical: 1.5,
+                              ),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFFFF3040),
+                                borderRadius: BorderRadius.circular(10),
+                                border: Border.all(
+                                  color: kWarmCream,
+                                  width: 1.5,
+                                ),
+                              ),
+                              constraints: const BoxConstraints(
+                                minWidth: 18,
+                                minHeight: 18,
+                              ),
+                              alignment: Alignment.center,
+                              child: Text(
+                                unreadCount > 9 ? '9+' : '$unreadCount',
+                                style: GoogleFonts.sourceSans3(
+                                  color: Colors.white,
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.bold,
+                                  height: 1.1,
+                                ),
+                                textAlign: TextAlign.center,
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
+                  );
+                },
               );
             },
           ),
@@ -1202,10 +2410,17 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
       body: user == null
           ? const Center(child: Text('Please sign in.'))
           : StreamBuilder<QuerySnapshot>(
-              stream: _firestore
-                  .collection('children')
-                  .where('parentId', isEqualTo: user.uid)
-                  .snapshots(),
+              stream: () {
+                if (_activeUserId != user.uid) {
+                  _activeUserId = user.uid;
+                  _userDocStream =
+                      _firestore.collection('users').doc(user.uid).snapshots();
+                }
+                return _firestore
+                    .collection('children')
+                    .where('parentId', isEqualTo: user.uid)
+                    .snapshots();
+              }(),
               builder: (context, snapshot) {
                 if (snapshot.connectionState == ConnectionState.waiting) {
                   return const Center(
@@ -1224,191 +2439,276 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
                   return Child.fromMap(doc.id, data);
                 }).toList();
 
-                if (_selectedChildId == null ||
-                    !children.any((c) => c.id == _selectedChildId)) {
-                  _selectedChildId = children.first.id;
-                }
+                final Map<String, dynamic>? activeCoachNoteData = childrenDocs
+                    .map((doc) => doc.data() as Map<String, dynamic>)
+                    .firstWhere(
+                      (data) {
+                        final note = (data['coachNote'] ?? data['coach_note'])?.toString() ?? '';
+                        return note.trim().isNotEmpty;
+                      },
+                      orElse: () => <String, dynamic>{},
+                    );
 
-                final selectedIndex = children.indexWhere((c) => c.id == _selectedChildId);
-                final selectedChild = children[selectedIndex];
-                final selectedDocData = childrenDocs[selectedIndex].data() as Map<String, dynamic>;
-
-                return Column(
+                return ListView(
+                  padding: const EdgeInsets.all(16),
                   children: [
-                    _buildChildSelectorBar(children),
-                    const Divider(height: 1, color: Color(0x221A2F25)),
-                    Expanded(
-                      child: ListView(
-                        padding: const EdgeInsets.all(16),
+                    _buildRecentNotificationBanner(),
+                    const SizedBox(height: 16),
+                    _buildLeaderboardBanner(),
+                    if (activeCoachNoteData != null && activeCoachNoteData.isNotEmpty) ...[
+                      const SizedBox(height: 16),
+                      _buildCoachNoteBanner(activeCoachNoteData),
+                    ],
+                    const SizedBox(height: 20),
+                    _buildLevelChangeBannerSection(childrenDocs),
+                    _buildWarriorsListSection(children, childrenDocs),
+                    const SizedBox(height: 16),
+                    _buildParentingArticlesBanner(childrenDocs),
+                    const SizedBox(height: 20),
+                    _buildAnalyticsCard(children),
+                    const SizedBox(height: 20),
+                    _buildEditorialLibraryBanner(),
+                    const SizedBox(height: 20),
+                    _buildEventsSection(),
+                  const SizedBox(height: 16),
+                  _buildHighlightsSection(),
+                ],
+              );
+            },
+          ),
+    );
+  }
+
+  Widget _buildWarriorsListSection(
+    List<Child> children,
+    List<QueryDocumentSnapshot> childrenDocs,
+  ) {
+    return StreamBuilder<QuerySnapshot>(
+      stream: _warriorCodesStream,
+      builder: (context, codeSnapshot) {
+        final Map<String, String> codeTitlesById = {};
+        if (codeSnapshot.hasData) {
+          for (final doc in codeSnapshot.data!.docs) {
+            final data = doc.data() as Map<String, dynamic>;
+            codeTitlesById[doc.id] = (data['title'] ?? 'Warrior Code').toString();
+          }
+        }
+
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'Your Warriors (${children.length})',
+              style: GoogleFonts.sourceSans3(
+                fontSize: 18,
+                fontWeight: FontWeight.bold,
+                color: kDeepOlive,
+              ),
+            ),
+            const SizedBox(height: 10),
+            ...List.generate(children.length, (index) {
+              final child = children[index];
+              final data = childrenDocs[index].data() as Map<String, dynamic>;
+              final String? photoBase64 =
+                  (data['photoBase64'] as String?) ?? (data['photoUrl'] as String?);
+              final List completedCodes =
+                  (data['codesCompleted'] as List?) ?? child.codesCompleted;
+              final int storedLevel = int.tryParse('${data['level'] ?? 0}') ?? 0;
+              final int level =
+                  storedLevel > 0 ? storedLevel : 1 + (completedCodes.length ~/ 5);
+              final bool isPendingApproval = child.status == 'pending_coach_approval';
+              final String currentCodeId = (data['currentCodeId'] ?? '').toString();
+              final String currentCodeLabel = isPendingApproval
+                  ? 'Awaiting Coach Approval'
+                  : (codeTitlesById[currentCodeId] ?? 'In Progress');
+              final String tenureText = _formatWarriorTenureDays(
+                data['approvedAt'],
+                fallbackCreatedAt: data['createdAt'],
+              );
+              final String feeStatus =
+                  (data['feeStatus'] ?? child.feeStatus ?? 'due').toString().toLowerCase();
+              final bool isPaid = feeStatus == 'paid';
+              final bool isBirthday = _isWarriorBirthdayToday(data);
+              final Uint8List? warriorAvatarBytes = _decodeCachedBytes(photoBase64);
+
+              _scheduleAgeSyncOnce(child.id, data);
+
+              return Container(
+                margin: const EdgeInsets.only(bottom: 10),
+                decoration: BoxDecoration(
+                  gradient: isBirthday
+                      ? const LinearGradient(
+                          colors: [
+                            Color(0xFFFCE7F3), // Soft pink
+                            Color(0xFFE0F2FE), // Soft sky blue
+                          ],
+                          begin: Alignment.topLeft,
+                          end: Alignment.bottomRight,
+                        )
+                      : null,
+                  color: isBirthday ? null : Colors.white,
+                  borderRadius: BorderRadius.circular(18),
+                  border: Border.all(
+                    color: isBirthday
+                        ? const Color(0xFFF472B6)
+                        : kDeepOlive.withOpacity(0.12),
+                    width: isBirthday ? 1.5 : 1,
+                  ),
+                ),
+                child: Material(
+                  color: Colors.transparent,
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(18),
+                    onTap: () {
+                      setState(() {
+                        _selectedChildId = child.id;
+                      });
+                      _openWarriorProfileSheet(
+                        childId: child.id,
+                        fallbackChild: child,
+                        fallbackData: data,
+                      );
+                    },
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                      child: Row(
                         children: [
-                          _buildRecentNotificationBanner(),
-                          const SizedBox(height: 16),
-                          _buildLeaderboardBanner(),
-                          const SizedBox(height: 16),
-                          _buildWarriorProfileCard(selectedChild, selectedDocData),
-                          const SizedBox(height: 20),
-                          _buildAnalyticsCard(children),
-                          const SizedBox(height: 20),
-                          _buildEditorialLibraryBanner(),
-                          const SizedBox(height: 20),
-                          _buildEventsSection(),
-                          const SizedBox(height: 16),
-                          _buildHighlightsSection(),
+                          CircleAvatar(
+                            radius: 26,
+                            backgroundColor: kDeepOlive,
+                            backgroundImage: warriorAvatarBytes != null
+                                ? MemoryImage(warriorAvatarBytes)
+                                : null,
+                            child: warriorAvatarBytes == null
+                                ? Text(
+                                    child.name.isNotEmpty ? child.name[0].toUpperCase() : 'W',
+                                    style: GoogleFonts.sourceSans3(
+                                      color: kWarmCream,
+                                      fontWeight: FontWeight.bold,
+                                      fontSize: 20,
+                                    ),
+                                  )
+                                : null,
+                          ),
+                          const SizedBox(width: 14),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  children: [
+                                    Flexible(
+                                      child: Text(
+                                        child.name,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: GoogleFonts.sourceSans3(
+                                          fontSize: 16,
+                                          fontWeight: FontWeight.bold,
+                                          color: kDeepOlive,
+                                        ),
+                                      ),
+                                    ),
+                                    if (isBirthday) ...[
+                                      const SizedBox(width: 6),
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(
+                                            horizontal: 8, vertical: 2),
+                                        decoration: BoxDecoration(
+                                          color: Colors.white.withOpacity(0.85),
+                                          borderRadius: BorderRadius.circular(10),
+                                          border: Border.all(
+                                            color: const Color(0xFFF472B6),
+                                          ),
+                                        ),
+                                        child: Text(
+                                          '🎂 🎉',
+                                          style: GoogleFonts.sourceSans3(
+                                            fontSize: 11,
+                                            fontWeight: FontWeight.bold,
+                                            color: const Color(0xFF9D174D),
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ],
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  tenureText,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: GoogleFonts.sourceSans3(
+                                    fontSize: 12,
+                                    color: kDeepOlive.withOpacity(0.65),
+                                  ),
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  isPendingApproval ? currentCodeLabel : 'Current: $currentCodeLabel',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: GoogleFonts.sourceSans3(
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w600,
+                                    color: kTerracotta,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Column(
+                            crossAxisAlignment: CrossAxisAlignment.end,
+                            children: [
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                                decoration: BoxDecoration(
+                                  color: level > 1 ? kTerracotta : Colors.grey.shade200,
+                                  borderRadius: BorderRadius.circular(14),
+                                ),
+                                child: Text(
+                                  'Level $level',
+                                  style: GoogleFonts.sourceSans3(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.bold,
+                                    color: level > 1 ? Colors.white : kDeepOlive,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(height: 6),
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                decoration: BoxDecoration(
+                                  color: isPaid ? const Color(0xFFE8F5E9) : const Color(0xFFFFEBEE),
+                                  borderRadius: BorderRadius.circular(8),
+                                ),
+                                child: Text(
+                                  isPaid ? 'Fee: PAID' : 'Fee: DUE',
+                                  style: GoogleFonts.sourceSans3(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.bold,
+                                    color: isPaid ? Colors.green.shade800 : Colors.red.shade800,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(width: 4),
+                          Icon(
+                            Icons.chevron_right_rounded,
+                            color: kDeepOlive.withOpacity(0.45),
+                          ),
                         ],
                       ),
                     ),
-                  ],
-                );
-              },
-            ),
-      bottomNavigationBar: StreamBuilder<QuerySnapshot>(
-        stream: user == null
-            ? const Stream.empty()
-            : _firestore
-                .collection('fee_challans')
-                .where('parentId', isEqualTo: user.uid)
-                .snapshots(),
-        builder: (context, snapshot) {
-          int unpaidCount = 0;
-          if (snapshot.hasData) {
-            unpaidCount = snapshot.data!.docs.where((doc) {
-              final data = doc.data() as Map<String, dynamic>;
-              final status = (data['status'] ?? '').toString().toLowerCase();
-              return status != 'paid';
-            }).length;
-          }
-
-          return BottomNavigationBar(
-            currentIndex: _currentBottomNavIndex,
-            type: BottomNavigationBarType.fixed,
-            backgroundColor: Colors.white,
-            selectedItemColor: kTerracotta,
-            unselectedItemColor: kDeepOlive.withOpacity(0.6),
-            selectedLabelStyle: GoogleFonts.sourceSans3(fontWeight: FontWeight.bold, fontSize: 12),
-            unselectedLabelStyle: GoogleFonts.sourceSans3(fontSize: 12),
-            onTap: (index) async {
-              setState(() {
-                _currentBottomNavIndex = index;
-              });
-
-              if (index == 1) {
-                await Navigator.push(
-                  context,
-                  MaterialPageRoute(
-                    builder: (_) => const ParentFeeChallansScreen(),
                   ),
-                );
-                if (mounted) {
-                  setState(() {
-                    _currentBottomNavIndex = 0;
-                  });
-                }
-              } else if (index == 2) {
-                _showAddChildDialog();
-                if (mounted) {
-                  setState(() {
-                    _currentBottomNavIndex = 0;
-                  });
-                }
-              } else if (index == 3) {
-                await Navigator.push(
-                  context,
-                  MaterialPageRoute(
-                    builder: (_) => const AccountSettingsScreen(),
-                  ),
-                );
-                if (mounted) {
-                  setState(() {
-                    _currentBottomNavIndex = 0;
-                  });
-                }
-              }
-            },
-            items: [
-              const BottomNavigationBarItem(
-                icon: Icon(Icons.home_outlined, color: kDeepOlive),
-                activeIcon: Icon(Icons.home, color: kTerracotta),
-                label: 'Home',
-              ),
-              BottomNavigationBarItem(
-                icon: Stack(
-                  clipBehavior: Clip.none,
-                  children: [
-                    const Icon(Icons.receipt_long_outlined, color: kDeepOlive),
-                    if (unpaidCount > 0)
-                      Positioned(
-                        right: -6,
-                        top: -4,
-                        child: Container(
-                          padding: const EdgeInsets.all(4),
-                          decoration: const BoxDecoration(
-                            color: Colors.red,
-                            shape: BoxShape.circle,
-                          ),
-                          constraints: const BoxConstraints(
-                            minWidth: 16,
-                            minHeight: 16,
-                          ),
-                          child: Text(
-                            '$unpaidCount',
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 9,
-                              fontWeight: FontWeight.bold,
-                            ),
-                            textAlign: TextAlign.center,
-                          ),
-                        ),
-                      ),
-                  ],
                 ),
-                activeIcon: Stack(
-                  clipBehavior: Clip.none,
-                  children: [
-                    const Icon(Icons.receipt_long, color: kTerracotta),
-                    if (unpaidCount > 0)
-                      Positioned(
-                        right: -6,
-                        top: -4,
-                        child: Container(
-                          padding: const EdgeInsets.all(4),
-                          decoration: const BoxDecoration(
-                            color: Colors.red,
-                            shape: BoxShape.circle,
-                          ),
-                          constraints: const BoxConstraints(
-                            minWidth: 16,
-                            minHeight: 16,
-                          ),
-                          child: Text(
-                            '$unpaidCount',
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 9,
-                              fontWeight: FontWeight.bold,
-                            ),
-                            textAlign: TextAlign.center,
-                          ),
-                        ),
-                      ),
-                  ],
-                ),
-                label: 'Fee Status',
-              ),
-              const BottomNavigationBarItem(
-                icon: Icon(Icons.person_add_alt_1_outlined, color: kDeepOlive),
-                activeIcon: Icon(Icons.person_add_alt_1, color: kTerracotta),
-                label: 'Add Warrior',
-              ),
-              const BottomNavigationBarItem(
-                icon: Icon(Icons.account_circle_outlined, color: kDeepOlive),
-                activeIcon: Icon(Icons.account_circle, color: kTerracotta),
-                label: 'Account',
-              ),
-            ],
-          );
-        },
-      ),
+              );
+            }),
+          ],
+        );
+      },
     );
   }
 
@@ -1492,20 +2792,92 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
     );
   }
 
+  Widget _buildCoachNoteBanner(Map<String, dynamic> childData) {
+    final String? coachNote = childData['coachNote'] ?? childData['coach_note'];
+
+    if (coachNote == null || coachNote.trim().isEmpty) {
+      return const SizedBox.shrink();
+    }
+
+    return Card(
+      color: const Color(0xFFFFFBEB),
+      elevation: 0,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(16),
+        side: const BorderSide(color: Color(0xFFFDE68A), width: 1.5),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(16.0),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: const Color(0xFFFEF08A),
+                shape: BoxShape.circle,
+                border: Border.all(color: const Color(0xFFEAB308), width: 1.5),
+              ),
+              child: const Icon(
+                Icons.announcement_rounded,
+                color: Color(0xFFCA8A04),
+                size: 24,
+              ),
+            ),
+            const SizedBox(width: 16),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Note From Coach!',
+                    style: GoogleFonts.sourceSans3(
+                      fontSize: 16,
+                      fontWeight: FontWeight.bold,
+                      color: const Color(0xFF78350F),
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    coachNote,
+                    style: GoogleFonts.sourceSans3(
+                      fontSize: 13,
+                      color: const Color(0xFF92400E),
+                      height: 1.3,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _buildRecentNotificationBanner() {
     return StreamBuilder<QuerySnapshot>(
-      stream: _firestore
-          .collection('notices')
-          .orderBy('createdAt', descending: true)
-          .snapshots(),
+      stream: _firestore.collection('notices').snapshots(),
       builder: (context, snapshot) {
-        if (!snapshot.hasData || snapshot.data!.docs.isEmpty) {
+        if (snapshot.hasError) {
+          debugPrint('Notices banner stream error: ${snapshot.error}');
           return const SizedBox.shrink();
         }
 
-        final notices = snapshot.data!.docs
+        final docs = snapshot.data?.docs ?? const [];
+        if (docs.isEmpty) {
+          return const SizedBox.shrink();
+        }
+
+        final notices = docs
             .map((d) => Notice.fromMap(d.id, d.data() as Map<String, dynamic>))
-            .toList();
+            .toList()
+          ..sort((a, b) {
+            if (a.createdAt == null && b.createdAt == null) return 0;
+            if (a.createdAt == null) return 1;
+            if (b.createdAt == null) return -1;
+            return b.createdAt!.compareTo(a.createdAt!);
+          });
 
         final latestNotice = notices.first;
         final timeAgo = _getRelativeTime(latestNotice.createdAt);
@@ -1522,7 +2894,8 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
                 border: Border.all(color: const Color(0xFFFFE082)),
               ),
               child: ListTile(
-                contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+                contentPadding:
+                    const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
                 leading: const CircleAvatar(
                   backgroundColor: kTerracotta,
                   radius: 18,
@@ -1532,7 +2905,8 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
                     Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                      padding:
+                          const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
                       decoration: BoxDecoration(
                         color: kTerracotta.withOpacity(0.15),
                         borderRadius: BorderRadius.circular(6),
@@ -1582,7 +2956,11 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
                     ],
                   ),
                 ),
-                trailing: const Icon(Icons.arrow_forward_ios, size: 14, color: kDeepOlive),
+                trailing: const Icon(
+                  Icons.arrow_forward_ios,
+                  size: 14,
+                  color: kDeepOlive,
+                ),
               ),
             ),
           ),
@@ -1591,14 +2969,147 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
     );
   }
 
+  Widget buildWarriorRankBanner({
+    required String warriorName,
+    required int completedCodesCount,
+  }) {
+    final String safeName =
+        warriorName.trim().isEmpty ? 'This warrior' : warriorName.trim();
+    const int codesPerTier = 5;
+    final int level = (1 + (completedCodesCount ~/ codesPerTier)).clamp(1, 5);
+    final int remainder = completedCodesCount % codesPerTier;
+    final int remainingInTier =
+        remainder == 0 ? codesPerTier : (codesPerTier - remainder);
+    final String codeWord = remainingInTier == 1 ? 'code' : 'codes';
+
+    late final String heading;
+    late final String subheading;
+
+    switch (level) {
+      case 1:
+        heading = '🛡️ Level 1 - Recruit';
+        subheading =
+            '$safeName is a Recruit: just beginning their Warrior journey. Every great Warrior starts here. Complete $remainingInTier more $codeWord to earn Scout status.';
+        break;
+      case 2:
+        heading = '🧭 Level 2 - Scout';
+        subheading =
+            '$safeName has risen to Scout: learning fast and growing braver every week. Complete $remainingInTier more $codeWord to earn Guardian status.';
+        break;
+      case 3:
+        heading = '⚔️ Level 3 - Guardian';
+        subheading =
+            '$safeName is now a Guardian: strong, patient, and looking out for others. Halfway to Warrior. Complete $remainingInTier more $codeWord to earn Champion status.';
+        break;
+      case 4:
+        heading = '🏆 Level 4 - Champion';
+        subheading =
+            '$safeName has become a Champion: one rank from the top, and it shows. Is regularly called for assisting in the class and cheering for their peers. Complete $remainingInTier more $codeWord to become a Jr. Warrior.';
+        break;
+      case 5:
+      default:
+        heading = '🌟 Level 5 - Warrior';
+        subheading =
+            '$safeName is a WARRIOR: the highest rank. They’ve lived all 20 codes. This is who they’ve become. They can stay on to learn how to be a leader and assist in classes and take on more challenges.';
+        break;
+    }
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: const Color(0xFFFFFBEB),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(
+          color: const Color(0xFFFDE68A),
+          width: 1.5,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            heading,
+            style: GoogleFonts.sourceSans3(
+              fontSize: 16,
+              fontWeight: FontWeight.bold,
+              color: const Color(0xFF78350F),
+            ),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            subheading,
+            style: GoogleFonts.sourceSans3(
+              fontSize: 13,
+              height: 1.4,
+              color: const Color(0xFF92400E),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildWarriorProfileCard(Child child, Map<String, dynamic> childData) {
-    final String parentName = childData['parentName'] ?? _auth.currentUser?.displayName ?? 'Parent';
-    final String feeStatus = (childData['feeStatus'] ?? child.feeStatus ?? 'due').toString().toLowerCase();
-    final String? photoBase64 = (childData['photoBase64'] as String?) ?? (childData['photoUrl'] as String?);
-    final List completedCodes = (childData['codesCompleted'] as List?) ?? child.codesCompleted;
-    final List customTrophies = (childData['trophiesEarned'] as List?) ?? [];
+    final String parentName =
+        childData['parentName'] ?? _auth.currentUser?.displayName ?? 'Parent';
+    final String feeStatus =
+        (childData['feeStatus'] ?? child.feeStatus ?? 'due').toString().toLowerCase();
+    final String? photoBase64 =
+        (childData['photoBase64'] as String?) ?? (childData['photoUrl'] as String?);
+    final List completedCodes =
+        (childData['codesCompleted'] as List?) ?? child.codesCompleted;
+    final List rawTrophies =
+        (childData['trophiesEarned'] as List?) ?? child.trophiesEarned;
     final isPaid = feeStatus == 'paid';
     final isPendingApproval = child.status == 'pending_coach_approval';
+    final int storedLevel = int.tryParse('${childData['level'] ?? 0}') ?? 0;
+    final int level =
+        storedLevel > 0 ? storedLevel : 1 + (completedCodes.length ~/ 5);
+    final String warriorTenureLabel = _formatWarriorTenureDays(
+      childData['approvedAt'],
+      fallbackCreatedAt: childData['createdAt'],
+    );
+
+    // Build coach-awarded trophies exclusively from rawTrophies (`trophiesEarned`).
+    final Map<String, Map<String, String?>> uniqueTrophies = {};
+    for (var item in rawTrophies) {
+      if (item == null) continue;
+
+      String title;
+      String subtitle = 'Coach Award';
+      String? imageUrl;
+
+      if (item is Map) {
+        title = (item['title'] ?? item['name'] ?? item['text'] ?? '')
+            .toString()
+            .trim();
+        subtitle = (item['subtitle'] ??
+                item['description'] ??
+                item['subline'] ??
+                'Coach Award')
+            .toString()
+            .trim();
+        imageUrl = (item['imageUrl'] ?? item['iconUrl'])?.toString();
+      } else {
+        title = item.toString().trim();
+      }
+
+      if (title.isEmpty) continue;
+      final key = title.toLowerCase();
+
+      uniqueTrophies.putIfAbsent(
+        key,
+        () => {
+          'title': title,
+          'subtitle': subtitle.isNotEmpty ? subtitle : 'Coach Award',
+          'imageUrl': imageUrl,
+        },
+      );
+    }
+
+    final trophyItems = uniqueTrophies.values.toList().reversed.toList();
+    final totalTrophyCount = trophyItems.length;
 
     return Container(
       padding: const EdgeInsets.all(20),
@@ -1623,13 +3134,19 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
                 radius: 34,
                 backgroundColor: kDeepOlive,
                 backgroundImage: (photoBase64 != null && photoBase64.isNotEmpty)
-                    ? MemoryImage(base64Decode(
-                        photoBase64.contains(',') ? photoBase64.split(',').last : photoBase64,
-                      ))
+                    ? MemoryImage(
+                        base64Decode(
+                          photoBase64.contains(',')
+                              ? photoBase64.split(',').last
+                              : photoBase64,
+                        ),
+                      )
                     : null,
                 child: (photoBase64 == null || photoBase64.isEmpty)
                     ? Text(
-                        child.name.isNotEmpty ? child.name[0].toUpperCase() : 'W',
+                        child.name.isNotEmpty
+                            ? child.name[0].toUpperCase()
+                            : 'W',
                         style: GoogleFonts.sourceSans3(
                           color: kWarmCream,
                           fontWeight: FontWeight.bold,
@@ -1672,16 +3189,37 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
                                 onPressed: () => _showEditWarriorDialog(
                                   childId: child.id,
                                   currentName: child.name,
-                                  currentAge: childData['age'] ?? child.age,
+                                  dateOfBirth: childData['dateOfBirth'] ?? childData['dob'],
                                   currentPhotoBase64: photoBase64,
                                 ),
                               ),
                             ],
                           ),
                         ),
-                        if (isPendingApproval)
+                        const SizedBox(width: 8),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 10, vertical: 4),
+                          decoration: BoxDecoration(
+                            color: level > 1
+                                ? kTerracotta
+                                : Colors.grey.shade300,
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: Text(
+                            'Level $level',
+                            style: GoogleFonts.sourceSans3(
+                              fontSize: 12,
+                              fontWeight: FontWeight.bold,
+                              color: level > 1 ? Colors.white : kDeepOlive,
+                            ),
+                          ),
+                        ),
+                        if (isPendingApproval) ...[
+                          const SizedBox(width: 6),
                           Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 8, vertical: 4),
                             decoration: BoxDecoration(
                               color: kTerracotta.withOpacity(0.15),
                               borderRadius: BorderRadius.circular(8),
@@ -1695,6 +3233,7 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
                               ),
                             ),
                           ),
+                        ],
                       ],
                     ),
                     Text(
@@ -1706,9 +3245,12 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
                     ),
                     const SizedBox(height: 6),
                     Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 10, vertical: 3),
                       decoration: BoxDecoration(
-                        color: isPaid ? const Color(0xFFE8F5E9) : const Color(0xFFFFEBEE),
+                        color: isPaid
+                            ? const Color(0xFFE8F5E9)
+                            : const Color(0xFFFFEBEE),
                         borderRadius: BorderRadius.circular(8),
                       ),
                       child: Text(
@@ -1716,7 +3258,26 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
                         style: GoogleFonts.sourceSans3(
                           fontSize: 11,
                           fontWeight: FontWeight.bold,
-                          color: isPaid ? Colors.green.shade800 : Colors.red.shade800,
+                          color: isPaid
+                              ? Colors.green.shade800
+                              : Colors.red.shade800,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 10, vertical: 3),
+                      decoration: BoxDecoration(
+                        color: kTerracotta.withOpacity(0.12),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Text(
+                        warriorTenureLabel,
+                        style: GoogleFonts.sourceSans3(
+                          fontSize: 11,
+                          fontWeight: FontWeight.bold,
+                          color: kTerracotta,
                         ),
                       ),
                     ),
@@ -1728,314 +3289,177 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
           const SizedBox(height: 16),
           Divider(color: kDeepOlive.withOpacity(0.15), height: 1),
           const SizedBox(height: 16),
-          StreamBuilder<QuerySnapshot>(
-            stream: _firestore.collection('warrior_codes').snapshots(),
-            builder: (context, snapshot) {
-              final unlockedCodesDocs = snapshot.hasData
-                  ? snapshot.data!.docs.where((d) => completedCodes.contains(d.id)).toList()
-                  : [];
-              
-              unlockedCodesDocs.sort((a, b) {
-                final orderA = (a.data() as Map<String, dynamic>)['order'] ?? 0;
-                final orderB = (b.data() as Map<String, dynamic>)['order'] ?? 0;
-                return orderB.compareTo(orderA);
-              });
 
-              final List<Widget> trophyCards = [];
-
-              for (var cDoc in unlockedCodesDocs) {
-                final cData = cDoc.data() as Map<String, dynamic>;
-                final codeTitle = cData['title'] ?? 'Code';
-                final reward = (cData['milestoneReward'] != null && cData['milestoneReward'].toString().isNotEmpty)
-                    ? cData['milestoneReward'].toString()
-                    : codeTitle;
-                final String? trophyImageUrl = cData['trophyImageUrl'] as String?;
-
-                trophyCards.add(
-                  Container(
-                    width: 220,
-                    margin: const EdgeInsets.only(right: 10),
-                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFFFFFBEB),
-                      borderRadius: BorderRadius.circular(16),
-                      border: Border.all(
-                        color: const Color(0xFFFDE68A),
-                        width: 1.5,
-                      ),
-                    ),
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.center,
-                      children: [
-                        if (trophyImageUrl != null && trophyImageUrl.isNotEmpty)
-                          Image.network(
-                            trophyImageUrl,
-                            width: 24,
-                            height: 24,
-                            fit: BoxFit.contain,
-                            errorBuilder: (_, __, ___) => _buildDefaultTrophyIcon(),
-                          )
-                        else
-                          _buildDefaultTrophyIcon(),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            children: [
-                              Text(
-                                reward,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: GoogleFonts.sourceSans3(
-                                  fontWeight: FontWeight.bold,
-                                  fontSize: 13,
-                                  color: const Color(0xFF78350F),
-                                ),
-                              ),
-                              Text(
-                                codeTitle,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: GoogleFonts.sourceSans3(
-                                  fontSize: 11,
-                                  color: const Color(0xFF92400E),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                );
-              }
-
-              for (var trophyItem in customTrophies.reversed) {
-                final String trophyTitle = trophyItem is Map
-                    ? (trophyItem['title'] ?? trophyItem['name'] ?? 'Custom Trophy')
-                    : trophyItem.toString();
-                final String trophySubtitle = trophyItem is Map
-                    ? (trophyItem['subtitle'] ?? trophyItem['description'] ?? 'Milestone Award')
-                    : 'Milestone Award';
-                final String? customImageUrl = trophyItem is Map ? trophyItem['imageUrl'] : null;
-
-                trophyCards.add(
-                  Container(
-                    width: 220,
-                    margin: const EdgeInsets.only(right: 10),
-                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFFFFFBEB),
-                      borderRadius: BorderRadius.circular(16),
-                      border: Border.all(
-                        color: const Color(0xFFFDE68A),
-                        width: 1.5,
-                      ),
-                    ),
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.center,
-                      children: [
-                        if (customImageUrl != null && customImageUrl.isNotEmpty)
-                          Image.network(
-                            customImageUrl,
-                            width: 24,
-                            height: 24,
-                            fit: BoxFit.contain,
-                            errorBuilder: (_, __, ___) => _buildDefaultTrophyIcon(),
-                          )
-                        else
-                          _buildDefaultTrophyIcon(),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            children: [
-                              Text(
-                                trophyTitle,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: GoogleFonts.sourceSans3(
-                                  fontWeight: FontWeight.bold,
-                                  fontSize: 13,
-                                  color: const Color(0xFF78350F),
-                                ),
-                              ),
-                              Text(
-                                trophySubtitle,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: GoogleFonts.sourceSans3(
-                                  fontSize: 11,
-                                  color: const Color(0xFF92400E),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                );
-              }
-
-              final totalTrophyCount = trophyCards.length;
-
-              return Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    'Trophies & Milestone Awards ($totalTrophyCount)',
-                    style: GoogleFonts.sourceSans3(
-                      fontSize: 17,
-                      fontWeight: FontWeight.bold,
-                      color: kDeepOlive,
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  totalTrophyCount == 0
-                      ? Container(
-                          width: double.infinity,
-                          padding: const EdgeInsets.all(12),
-                          decoration: BoxDecoration(
-                            color: const Color(0xFFF9FAFB),
-                            borderRadius: BorderRadius.circular(12),
-                            border: Border.all(color: Colors.grey.shade300),
-                          ),
-                          child: Text(
-                            'No trophies earned yet. Complete Warrior Codes to unlock awards!',
-                            style: GoogleFonts.sourceSans3(
-                              fontSize: 13,
-                              color: kDeepOlive.withOpacity(0.6),
-                            ),
-                          ),
-                        )
-                      : SizedBox(
-                          height: 64,
-                          child: ListView.builder(
-                            scrollDirection: Axis.horizontal,
-                            itemCount: trophyCards.length,
-                            itemBuilder: (context, index) {
-                              return trophyCards[index];
-                            },
-                          ),
-                        ),
-                ],
-              );
-            },
+          // --- WARRIOR RANK TIER BANNER ---
+          buildWarriorRankBanner(
+            warriorName: child.name,
+            completedCodesCount: completedCodes.length,
           ),
-          const SizedBox(height: 24),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Text(
-                'Code Progress & History',
-                style: GoogleFonts.sourceSans3(
-                  fontSize: 17,
-                  fontWeight: FontWeight.bold,
-                  color: kDeepOlive,
-                ),
-              ),
-              StreamBuilder<QuerySnapshot>(
-                stream: _firestore.collection('warrior_codes').snapshots(),
-                builder: (context, codeSnapshot) {
-                  return StreamBuilder<QuerySnapshot>(
-                    stream: _firestore
-                        .collection('approvals_queue')
-                        .where('childId', isEqualTo: child.id)
-                        .snapshots(),
-                    builder: (context, approvalsSnapshot) {
-                      return TextButton(
-                        onPressed: (!codeSnapshot.hasData || codeSnapshot.data!.docs.isEmpty)
-                            ? null
-                            : () {
-                                final docs = List<QueryDocumentSnapshot>.from(codeSnapshot.data!.docs);
-                                docs.sort((a, b) {
-                                  final orderA = (a.data() as Map<String, dynamic>)['order'] ?? 0;
-                                  final orderB = (b.data() as Map<String, dynamic>)['order'] ?? 0;
-                                  return orderA.compareTo(orderB);
-                                });
+          const SizedBox(height: 16),
 
-                                final pendingCodeIds = <String>{};
-                                if (approvalsSnapshot.hasData) {
-                                  for (var doc in approvalsSnapshot.data!.docs) {
-                                    final data = doc.data() as Map<String, dynamic>;
-                                    if ((data['status'] ?? '').toString().toLowerCase() == 'pending') {
-                                      final codeId = (data['codeId'] ?? '').toString();
-                                      if (codeId.isNotEmpty) pendingCodeIds.add(codeId);
-                                    }
-                                  }
-                                }
+          // --- COACH-AWARDED TROPHIES ONLY ---
+          Text(
+            'Awards & Trophies ($totalTrophyCount)',
+            style: GoogleFonts.sourceSans3(
+              fontSize: 17,
+              fontWeight: FontWeight.bold,
+              color: kDeepOlive,
+            ),
+          ),
+          const SizedBox(height: 12),
+          totalTrophyCount == 0
+              ? Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFF9FAFB),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: Colors.grey.shade300),
+                  ),
+                  child: Text(
+                    'No coach awards earned yet.',
+                    style: GoogleFonts.sourceSans3(
+                      fontSize: 13,
+                      color: kDeepOlive.withOpacity(0.6),
+                    ),
+                  ),
+                )
+              : SizedBox(
+                  height: 64,
+                  child: ListView.builder(
+                    scrollDirection: Axis.horizontal,
+                    itemCount: trophyItems.length,
+                    itemBuilder: (context, index) {
+                      final trophyItem = trophyItems[index];
+                      final String trophyTitle = trophyItem['title']!;
+                      final String trophySubtitle = trophyItem['subtitle']!;
+                      final String? customImageUrl = trophyItem['imageUrl'];
 
-                                int activeIndex = docs.indexWhere((doc) => !completedCodes.contains(doc.id));
-                                if (activeIndex == -1 && docs.isNotEmpty) {
-                                  activeIndex = docs.length - 1;
-                                }
-
-                                _showAllCodesModal(
-                                  context: context,
-                                  docs: docs,
-                                  completedCodes: completedCodes,
-                                  pendingCodeIds: pendingCodeIds,
-                                  activeIndex: activeIndex,
-                                  childId: child.id,
-                                  childName: child.name,
-                                );
-                              },
-                        child: Text(
-                          'View All',
-                          style: GoogleFonts.sourceSans3(
-                            fontSize: 14,
-                            fontWeight: FontWeight.bold,
-                            color: kTerracotta,
+                      return Container(
+                        width: 220,
+                        margin: const EdgeInsets.only(right: 10),
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 14, vertical: 10),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFFFFBEB),
+                          borderRadius: BorderRadius.circular(16),
+                          border: Border.all(
+                            color: const Color(0xFFFDE68A),
+                            width: 1.5,
                           ),
+                        ),
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.center,
+                          children: [
+                            if (customImageUrl != null &&
+                                customImageUrl.isNotEmpty)
+                              Image.network(
+                                customImageUrl,
+                                width: 24,
+                                height: 24,
+                                fit: BoxFit.contain,
+                                errorBuilder: (_, __, ___) => const Icon(
+                                  Icons.military_tech,
+                                  color: Color(0xFFD97706),
+                                  size: 24,
+                                ),
+                              )
+                            else
+                              const Icon(
+                                Icons.military_tech,
+                                color: Color(0xFFD97706),
+                                size: 24,
+                              ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  Text(
+                                    trophyTitle,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: GoogleFonts.sourceSans3(
+                                      fontWeight: FontWeight.bold,
+                                      fontSize: 13,
+                                      color: const Color(0xFF78350F),
+                                    ),
+                                  ),
+                                  Text(
+                                    trophySubtitle,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: GoogleFonts.sourceSans3(
+                                      fontSize: 11,
+                                      color: const Color(0xFF92400E),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
                         ),
                       );
                     },
-                  );
-                },
-              ),
-            ],
-          ),
-          const SizedBox(height: 12),
+                  ),
+                ),
+
+          const SizedBox(height: 24),
+
+          // --- CODE PROGRESS & HISTORY ---
           StreamBuilder<QuerySnapshot>(
-            stream: _firestore
-                .collection('approvals_queue')
-                .where('childId', isEqualTo: child.id)
-                .snapshots(),
-            builder: (context, approvalsSnapshot) {
-              final pendingCodeIds = <String>{};
-              if (approvalsSnapshot.hasData) {
-                for (var doc in approvalsSnapshot.data!.docs) {
-                  final data = doc.data() as Map<String, dynamic>;
-                  if ((data['status'] ?? '').toString().toLowerCase() == 'pending') {
-                    final codeId = (data['codeId'] ?? '').toString();
-                    if (codeId.isNotEmpty) pendingCodeIds.add(codeId);
-                  }
-                }
-              }
-
+            stream: _firestore.collection('warrior_codes').snapshots(),
+            builder: (context, codesSnapshot) {
               return StreamBuilder<QuerySnapshot>(
-                stream: _firestore.collection('warrior_codes').snapshots(),
-                builder: (context, snapshot) {
-                  if (!snapshot.hasData) {
-                    return const Center(child: CircularProgressIndicator(color: kTerracotta));
+                stream: _firestore
+                    .collection('approvals_queue')
+                    .where('childId', isEqualTo: child.id)
+                    .snapshots(),
+                builder: (context, approvalsSnapshot) {
+                  final pendingCodeIds = <String>{};
+                  final rejectedCodeIds = <String>{};
+                  final approvedCodeIds = <String>{};
+
+                  if (approvalsSnapshot.hasData) {
+                    for (var doc in approvalsSnapshot.data!.docs) {
+                      final data = doc.data() as Map<String, dynamic>;
+                      final status =
+                          (data['status'] ?? '').toString().toLowerCase();
+                      final codeId = (data['codeId'] ?? '').toString();
+                      if (codeId.isNotEmpty) {
+                        if (status == 'pending') {
+                          pendingCodeIds.add(codeId);
+                        } else if (status == 'rejected') {
+                          rejectedCodeIds.add(codeId);
+                        } else if (status == 'approved') {
+                          approvedCodeIds.add(codeId);
+                        }
+                      }
+                    }
                   }
 
-                  final docs = List<QueryDocumentSnapshot>.from(snapshot.data!.docs);
+                  final List<QueryDocumentSnapshot> docs =
+                      codesSnapshot.hasData
+                          ? List<QueryDocumentSnapshot>.from(
+                              codesSnapshot.data!.docs)
+                          : <QueryDocumentSnapshot>[];
+
                   docs.sort((a, b) {
-                    final orderA = (a.data() as Map<String, dynamic>)['order'] ?? 0;
-                    final orderB = (b.data() as Map<String, dynamic>)['order'] ?? 0;
+                    final orderA =
+                        (a.data() as Map<String, dynamic>)['order'] ?? 0;
+                    final orderB =
+                        (b.data() as Map<String, dynamic>)['order'] ?? 0;
                     return orderA.compareTo(orderB);
                   });
 
-                  if (docs.isEmpty) {
-                    return const SizedBox.shrink();
-                  }
+                  int activeIndex = docs.indexWhere((doc) =>
+                      !completedCodes.contains(doc.id) &&
+                      !approvedCodeIds.contains(doc.id) &&
+                      !pendingCodeIds.contains(doc.id) &&
+                      !rejectedCodeIds.contains(doc.id));
 
-                  int activeIndex = docs.indexWhere((doc) => !completedCodes.contains(doc.id));
-                  if (activeIndex == -1) {
+                  if (activeIndex == -1 && docs.isNotEmpty) {
                     activeIndex = docs.length - 1;
                   }
 
@@ -2054,9 +3478,19 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
                   }
 
                   final displayIndices = <int>[];
-                  if (prevIndex >= 0 && prevIndex < docs.length) displayIndices.add(prevIndex);
-                  if (currIndex >= 0 && currIndex < docs.length && !displayIndices.contains(currIndex)) displayIndices.add(currIndex);
-                  if (nextIndex >= 0 && nextIndex < docs.length && !displayIndices.contains(nextIndex)) displayIndices.add(nextIndex);
+                  if (prevIndex >= 0 && prevIndex < docs.length) {
+                    displayIndices.add(prevIndex);
+                  }
+                  if (currIndex >= 0 &&
+                      currIndex < docs.length &&
+                      !displayIndices.contains(currIndex)) {
+                    displayIndices.add(currIndex);
+                  }
+                  if (nextIndex >= 0 &&
+                      nextIndex < docs.length &&
+                      !displayIndices.contains(nextIndex)) {
+                    displayIndices.add(nextIndex);
+                  }
 
                   if (displayIndices.length < 3) {
                     displayIndices.clear();
@@ -2065,155 +3499,263 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
                     }
                   }
 
-                  return ListView.builder(
-                    shrinkWrap: true,
-                    physics: const NeverScrollableScrollPhysics(),
-                    itemCount: displayIndices.length,
-                    itemBuilder: (context, listIndex) {
-                      final index = displayIndices[listIndex];
-                      final doc = docs[index];
-                      final codeData = doc.data() as Map<String, dynamic>;
-                      final codeId = doc.id;
-                      final title = codeData['title'] ?? 'Warrior Code';
-                      final reward = codeData['milestoneReward'] ?? '';
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Text(
+                            'Code Progress & History',
+                            style: GoogleFonts.sourceSans3(
+                              fontSize: 17,
+                              fontWeight: FontWeight.bold,
+                              color: kDeepOlive,
+                            ),
+                          ),
+                          TextButton(
+                            onPressed: docs.isEmpty
+                                ? null
+                                : () {
+                                    _showAllCodesModal(
+                                      context: context,
+                                      docs: docs,
+                                      completedCodes: completedCodes,
+                                      pendingCodeIds: pendingCodeIds,
+                                      rejectedCodeIds: rejectedCodeIds,
+                                      approvedCodeIds: approvedCodeIds,
+                                      activeIndex: activeIndex,
+                                      childId: child.id,
+                                      childName: child.name,
+                                    );
+                                  },
+                            child: Text(
+                              'View All',
+                              style: GoogleFonts.sourceSans3(
+                                fontSize: 14,
+                                fontWeight: FontWeight.bold,
+                                color: kTerracotta,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 12),
+                      if (!codesSnapshot.hasData)
+                        const Center(
+                          child: CircularProgressIndicator(
+                            color: kTerracotta,
+                          ),
+                        )
+                      else if (docs.isEmpty)
+                        const SizedBox.shrink()
+                      else
+                        ListView.builder(
+                          shrinkWrap: true,
+                          physics: const NeverScrollableScrollPhysics(),
+                          itemCount: displayIndices.length,
+                          itemBuilder: (context, listIndex) {
+                            final index = displayIndices[listIndex];
+                            final doc = docs[index];
+                            final codeData =
+                                doc.data() as Map<String, dynamic>;
+                            final codeId = doc.id;
+                            final title =
+                                codeData['title'] ?? 'Warrior Code';
+                            final reward = codeData['milestoneReward'] ?? '';
 
-                      final isCompleted = completedCodes.contains(codeId);
-                      final isPending = pendingCodeIds.contains(codeId);
-                      final isCurrent = !isCompleted && index == activeIndex;
-                      final isUnlocked = isCompleted || isPending || isCurrent;
+                            final isCompleted =
+                                completedCodes.contains(codeId) ||
+                                    approvedCodeIds.contains(codeId);
+                            final isPending = pendingCodeIds.contains(codeId);
+                            final isRejected =
+                                rejectedCodeIds.contains(codeId);
+                            final isCurrent = !isCompleted &&
+                                !isRejected &&
+                                index == activeIndex;
+                            final isUnlocked = isCompleted ||
+                                isPending ||
+                                isRejected ||
+                                isCurrent;
 
-                      Color cardBg = Colors.white;
-                      Color borderColor = kDeepOlive.withOpacity(0.12);
-                      Color statusBg = const Color(0xFFE8F5E9);
-                      Color statusTextColor = Colors.green.shade700;
-                      String statusText = 'Completed';
-                      Widget leadingIcon = const CircleAvatar(
-                        radius: 18,
-                        backgroundColor: Color(0xFFE8F5E9),
-                        child: Icon(Icons.check_circle, color: Colors.green, size: 22),
-                      );
-
-                      if (isCompleted) {
-                        statusBg = const Color(0xFFE8F5E9);
-                        statusTextColor = Colors.green.shade700;
-                        statusText = 'Completed';
-                        leadingIcon = const CircleAvatar(
-                          radius: 18,
-                          backgroundColor: Color(0xFFE8F5E9),
-                          child: Icon(Icons.check_circle, color: Colors.green, size: 22),
-                        );
-                      } else if (isPending) {
-                        borderColor = Colors.orange.shade300;
-                        statusBg = Colors.orange.withOpacity(0.15);
-                        statusTextColor = Colors.orange.shade800;
-                        statusText = 'Pending Review';
-                        leadingIcon = CircleAvatar(
-                          radius: 18,
-                          backgroundColor: Colors.orange.withOpacity(0.15),
-                          child: Icon(Icons.hourglass_top, color: Colors.orange.shade800, size: 20),
-                        );
-                      } else if (isCurrent) {
-                        borderColor = kTerracotta;
-                        statusBg = const Color(0xFFFDE8E4);
-                        statusTextColor = kTerracotta;
-                        statusText = 'In Progress (Active)';
-                        leadingIcon = const CircleAvatar(
-                          radius: 18,
-                          backgroundColor: Color(0xFFFDE8E4),
-                          child: Icon(Icons.play_arrow_rounded, color: kTerracotta, size: 24),
-                        );
-                      } else {
-                        statusBg = Colors.grey.shade100;
-                        statusTextColor = Colors.grey.shade600;
-                        statusText = 'Locked';
-                        leadingIcon = CircleAvatar(
-                          radius: 18,
-                          backgroundColor: Colors.grey.shade100,
-                          child: Icon(Icons.lock_outline, color: Colors.grey.shade500, size: 20),
-                        );
-                      }
-
-                      return GestureDetector(
-                        onTap: () {
-                          if (!isUnlocked) {
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              SnackBar(
-                                content: Text('Complete previous Warrior Codes to unlock $title.'),
-                                behavior: SnackBarBehavior.floating,
-                                duration: const Duration(seconds: 2),
+                            Color cardBg = Colors.white;
+                            Color borderColor = kDeepOlive.withOpacity(0.12);
+                            Color statusBg = const Color(0xFFE8F5E9);
+                            Color statusTextColor = Colors.green.shade700;
+                            String statusText = 'Completed';
+                            Widget leadingIcon = const CircleAvatar(
+                              radius: 18,
+                              backgroundColor: Color(0xFFE8F5E9),
+                              child: Icon(
+                                Icons.check_circle,
+                                color: Colors.green,
+                                size: 22,
                               ),
                             );
-                            return;
-                          }
 
-                          Navigator.push(
-                            context,
-                            MaterialPageRoute(
-                              builder: (_) => CodeDetailScreen(
-                                childId: child.id,
-                                codeId: codeId,
-                              ),
-                            ),
-                          );
-                        },
-                        child: Opacity(
-                          opacity: isUnlocked ? 1.0 : 0.6,
-                          child: Container(
-                            margin: const EdgeInsets.only(bottom: 10),
-                            padding: const EdgeInsets.all(14),
-                            decoration: BoxDecoration(
-                              color: cardBg,
-                              borderRadius: BorderRadius.circular(16),
-                              border: Border.all(color: borderColor, width: isCurrent ? 1.5 : 1),
-                            ),
-                            child: Row(
-                              children: [
-                                leadingIcon,
-                                const SizedBox(width: 14),
-                                Expanded(
-                                  child: Column(
-                                    crossAxisAlignment: CrossAxisAlignment.start,
+                            if (isCompleted) {
+                              statusBg = const Color(0xFFE8F5E9);
+                              statusTextColor = Colors.green.shade700;
+                              statusText = 'Completed';
+                              leadingIcon = const CircleAvatar(
+                                radius: 18,
+                                backgroundColor: Color(0xFFE8F5E9),
+                                child: Icon(
+                                  Icons.check_circle,
+                                  color: Colors.green,
+                                  size: 22,
+                                ),
+                              );
+                            } else if (isRejected) {
+                              borderColor = Colors.red.shade300;
+                              statusBg = Colors.red.withOpacity(0.12);
+                              statusTextColor = Colors.red.shade800;
+                              statusText = 'Rejected (Please Redo)';
+                              leadingIcon = CircleAvatar(
+                                radius: 18,
+                                backgroundColor: Colors.red.withOpacity(0.12),
+                                child: Icon(
+                                  Icons.error_outline,
+                                  color: Colors.red.shade800,
+                                  size: 20,
+                                ),
+                              );
+                            } else if (isPending) {
+                              borderColor = Colors.orange.shade300;
+                              statusBg = Colors.orange.withOpacity(0.15);
+                              statusTextColor = Colors.orange.shade800;
+                              statusText = 'Pending Review';
+                              leadingIcon = CircleAvatar(
+                                radius: 18,
+                                backgroundColor:
+                                    Colors.orange.withOpacity(0.15),
+                                child: Icon(
+                                  Icons.hourglass_top,
+                                  color: Colors.orange.shade800,
+                                  size: 20,
+                                ),
+                              );
+                            } else if (isCurrent) {
+                              borderColor = kTerracotta;
+                              statusBg = const Color(0xFFFDE8E4);
+                              statusTextColor = kTerracotta;
+                              statusText = 'In Progress (Active)';
+                              leadingIcon = const CircleAvatar(
+                                radius: 18,
+                                backgroundColor: Color(0xFFFDE8E4),
+                                child: Icon(
+                                  Icons.play_arrow_rounded,
+                                  color: kTerracotta,
+                                  size: 24,
+                                ),
+                              );
+                            } else {
+                              statusBg = Colors.grey.shade100;
+                              statusTextColor = Colors.grey.shade600;
+                              statusText = 'Locked';
+                              leadingIcon = CircleAvatar(
+                                radius: 18,
+                                backgroundColor: Colors.grey.shade100,
+                                child: Icon(
+                                  Icons.lock_outline,
+                                  color: Colors.grey.shade500,
+                                  size: 20,
+                                ),
+                              );
+                            }
+
+                            return GestureDetector(
+                              onTap: () {
+                                if (!isUnlocked) {
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    SnackBar(
+                                      content: Text(
+                                        'Complete previous Warrior Codes to unlock $title.',
+                                      ),
+                                      behavior: SnackBarBehavior.floating,
+                                      duration: const Duration(seconds: 2),
+                                    ),
+                                  );
+                                  return;
+                                }
+
+                                Navigator.push(
+                                  context,
+                                  MaterialPageRoute(
+                                    builder: (_) => CodeDetailScreen(
+                                      childId: child.id,
+                                      codeId: codeId,
+                                    ),
+                                  ),
+                                );
+                              },
+                              child: Opacity(
+                                opacity: isUnlocked ? 1.0 : 0.6,
+                                child: Container(
+                                  margin: const EdgeInsets.only(bottom: 10),
+                                  padding: const EdgeInsets.all(14),
+                                  decoration: BoxDecoration(
+                                    color: cardBg,
+                                    borderRadius: BorderRadius.circular(16),
+                                    border: Border.all(
+                                      color: borderColor,
+                                      width: isCurrent ? 1.5 : 1,
+                                    ),
+                                  ),
+                                  child: Row(
                                     children: [
-                                      Text(
-                                        title,
-                                        style: GoogleFonts.sourceSans3(
-                                          fontWeight: FontWeight.bold,
-                                          fontSize: 16,
-                                          color: kDeepOlive,
+                                      leadingIcon,
+                                      const SizedBox(width: 14),
+                                      Expanded(
+                                        child: Column(
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.start,
+                                          children: [
+                                            Text(
+                                              title,
+                                              style: GoogleFonts.sourceSans3(
+                                                fontWeight: FontWeight.bold,
+                                                fontSize: 16,
+                                                color: kDeepOlive,
+                                              ),
+                                            ),
+                                            if (reward.isNotEmpty)
+                                              Text(
+                                                'Reward: $reward',
+                                                style: GoogleFonts.sourceSans3(
+                                                  fontSize: 12,
+                                                  color: kDeepOlive
+                                                      .withOpacity(0.65),
+                                                ),
+                                              ),
+                                          ],
                                         ),
                                       ),
-                                      if (reward.isNotEmpty)
-                                        Text(
-                                          'Reward: $reward',
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(
+                                            horizontal: 10, vertical: 4),
+                                        decoration: BoxDecoration(
+                                          color: statusBg,
+                                          borderRadius:
+                                              BorderRadius.circular(8),
+                                        ),
+                                        child: Text(
+                                          statusText,
                                           style: GoogleFonts.sourceSans3(
-                                            fontSize: 12,
-                                            color: kDeepOlive.withOpacity(0.65),
+                                            fontWeight: FontWeight.bold,
+                                            fontSize: 11,
+                                            color: statusTextColor,
                                           ),
                                         ),
+                                      ),
                                     ],
                                   ),
                                 ),
-                                Container(
-                                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                                  decoration: BoxDecoration(
-                                    color: statusBg,
-                                    borderRadius: BorderRadius.circular(8),
-                                  ),
-                                  child: Text(
-                                    statusText,
-                                    style: GoogleFonts.sourceSans3(
-                                      fontWeight: FontWeight.bold,
-                                      fontSize: 11,
-                                      color: statusTextColor,
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
+                              ),
+                            );
+                          },
                         ),
-                      );
-                    },
+                    ],
                   );
                 },
               );
@@ -2224,44 +3766,13 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
     );
   }
 
-  Widget _buildDefaultTrophyIcon() {
-    return Container(
-      padding: const EdgeInsets.all(6),
-      decoration: BoxDecoration(
-        color: const Color(0xFFFEF08A),
-        shape: BoxShape.circle,
-        boxShadow: [
-          BoxShadow(
-            color: const Color(0xFFFACC15).withOpacity(0.6),
-            blurRadius: 8,
-            spreadRadius: 2,
-          ),
-        ],
-        border: Border.all(
-          color: const Color(0xFFEAB308),
-          width: 1.5,
-        ),
-      ),
-      child: const Icon(
-        Icons.emoji_events_rounded,
-        color: Color(0xFFCA8A04),
-        size: 20,
-      ),
-    );
-  }
-
   Widget _buildEventsSection() {
     return StreamBuilder<QuerySnapshot>(
       stream: _firestore.collection('events').snapshots(),
       builder: (context, snapshot) {
-        final events = (snapshot.hasData && snapshot.data!.docs.isNotEmpty)
-            ? snapshot.data!.docs
-                .map((d) => UpcomingEvent.fromMap(d.id, d.data() as Map<String, dynamic>))
-                .toList()
-            : <UpcomingEvent>[];
-
-        // Safe sort by document index/order or fallback
-        events.sort((a, b) => 0);
+        final docs = (snapshot.hasData && snapshot.data!.docs.isNotEmpty)
+            ? List<QueryDocumentSnapshot>.from(snapshot.data!.docs)
+            : <QueryDocumentSnapshot>[];
 
         return Column(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -2275,7 +3786,7 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
               ),
             ),
             const SizedBox(height: 8),
-            events.isEmpty
+            docs.isEmpty
                 ? Container(
                     width: double.infinity,
                     padding: const EdgeInsets.all(16),
@@ -2286,37 +3797,75 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
                     ),
                     child: Text(
                       'No scheduled upcoming events or guest sessions.',
-                      style: GoogleFonts.sourceSans3(color: kDeepOlive.withOpacity(0.6)),
+                      style: GoogleFonts.sourceSans3(
+                        color: kDeepOlive.withOpacity(0.6),
+                      ),
                     ),
                   )
                 : SizedBox(
-                    height: 115,
-                    child: ListView.separated(
+                    height: docs.length > 1 ? 236 : 112,
+                    child: GridView.builder(
                       scrollDirection: Axis.horizontal,
-                      itemCount: events.length,
-                      separatorBuilder: (_, __) => const SizedBox(width: 12),
+                      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                        crossAxisCount: docs.length > 1 ? 2 : 1,
+                        mainAxisSpacing: 12,
+                        crossAxisSpacing: 12,
+                        mainAxisExtent: 210,
+                      ),
+                      itemCount: docs.length,
                       itemBuilder: (context, index) {
-                        final event = events[index];
+                        final doc = docs[index];
+                        final data = doc.data() as Map<String, dynamic>;
+                        final event = UpcomingEvent.fromMap(doc.id, data);
+                        final String postedDate = _formatPostedDate(
+                          data['eventDate'] ?? data['createdAt'],
+                        );
+
                         return GestureDetector(
-                          onTap: () => _showEventDetailModal(event),
+                          onTap: () => _showEventDetailModal(
+                            event,
+                            postedDate: postedDate,
+                          ),
                           child: Container(
-                            width: 210,
                             padding: const EdgeInsets.all(12),
                             decoration: BoxDecoration(
                               color: Colors.white,
                               borderRadius: BorderRadius.circular(12),
-                              border: Border.all(color: kDeepOlive.withOpacity(0.12)),
+                              border: Border.all(
+                                color: kDeepOlive.withOpacity(0.12),
+                              ),
                             ),
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisAlignment: MainAxisAlignment.center,
                               children: [
-                                Text(
-                                  event.category.toUpperCase(),
-                                  style: GoogleFonts.sourceSans3(
-                                    fontSize: 10,
-                                    fontWeight: FontWeight.bold,
-                                    color: kTerracotta,
-                                  ),
+                                Row(
+                                  children: [
+                                    Flexible(
+                                      child: Text(
+                                        event.category.toUpperCase(),
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: GoogleFonts.sourceSans3(
+                                          fontSize: 10,
+                                          fontWeight: FontWeight.bold,
+                                          color: kTerracotta,
+                                        ),
+                                      ),
+                                    ),
+                                    if (postedDate.isNotEmpty) ...[
+                                      Text(
+                                        ' • $postedDate',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: GoogleFonts.sourceSans3(
+                                          fontSize: 10,
+                                          fontWeight: FontWeight.w600,
+                                          color: kDeepOlive.withOpacity(0.55),
+                                        ),
+                                      ),
+                                    ],
+                                  ],
                                 ),
                                 const SizedBox(height: 4),
                                 Text(
@@ -2351,22 +3900,30 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
     );
   }
 
+
+
   Widget _buildHighlightsSection() {
     return StreamBuilder<QuerySnapshot>(
       stream: _firestore.collection('highlights').snapshots(),
       builder: (context, snapshot) {
-        final docs = snapshot.hasData ? List<QueryDocumentSnapshot>.from(snapshot.data!.docs) : [];
+        if (snapshot.hasError) {
+          debugPrint('Highlights stream error: ${snapshot.error}');
+          return const SizedBox.shrink();
+        }
 
-        // Sort highlights descending by timestamp/createdAt so the most recent appears on the far left
+        final docs = snapshot.hasData
+            ? List<QueryDocumentSnapshot>.from(snapshot.data!.docs)
+            : <QueryDocumentSnapshot>[];
+
         docs.sort((a, b) {
           final dataA = a.data() as Map<String, dynamic>;
           final dataB = b.data() as Map<String, dynamic>;
-          
-          final timeA = (dataA['createdAt'] is Timestamp) 
-              ? (dataA['createdAt'] as Timestamp).toDate() 
+
+          final timeA = (dataA['createdAt'] is Timestamp)
+              ? (dataA['createdAt'] as Timestamp).toDate()
               : DateTime(0);
-          final timeB = (dataB['createdAt'] is Timestamp) 
-              ? (dataB['createdAt'] as Timestamp).toDate() 
+          final timeB = (dataB['createdAt'] is Timestamp)
+              ? (dataB['createdAt'] as Timestamp).toDate()
               : DateTime(0);
 
           return timeB.compareTo(timeA);
@@ -2395,42 +3952,72 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
                     ),
                     child: Text(
                       'No class highlights or moment clips posted yet.',
-                      style: GoogleFonts.sourceSans3(color: kDeepOlive.withOpacity(0.6)),
+                      style: GoogleFonts.sourceSans3(
+                        color: kDeepOlive.withOpacity(0.6),
+                      ),
                     ),
                   )
                 : SizedBox(
-                    height: 140,
-                    child: ListView.separated(
+                    height: docs.length > 1 ? 292 : 140,
+                    child: GridView.builder(
                       scrollDirection: Axis.horizontal,
+                      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                        crossAxisCount: docs.length > 1 ? 2 : 1,
+                        mainAxisSpacing: 12,
+                        crossAxisSpacing: 12,
+                        mainAxisExtent: 195,
+                      ),
                       itemCount: docs.length,
-                      separatorBuilder: (_, __) => const SizedBox(width: 12),
                       itemBuilder: (context, index) {
                         final data = docs[index].data() as Map<String, dynamic>;
-                        final String title = data['title'] ?? 'Class Moment';
-                        final String caption = data['caption'] ?? '';
-                        final String? photoBase64 = data['photoBase64'] as String?;
-                        final String? videoUrl = data['videoUrl'] as String?;
-                        final bool hasImage = photoBase64 != null && photoBase64.isNotEmpty;
-                        final bool hasVideoUrl = videoUrl != null && videoUrl.isNotEmpty;
-                        final bool isInstagramReel =
-                            hasVideoUrl && videoUrl.toLowerCase().contains('instagram.com');
+                        final String title =
+                            (data['title'] ?? 'Class Moment').toString();
+                        final String caption =
+                            (data['caption'] ?? '').toString().trim();
+                        final String photoBase64 =
+                            (data['photoBase64'] ?? '').toString().trim();
+                        final String videoUrl =
+                            (data['videoUrl'] ?? '').toString().trim();
+
+                        final bool hasVideo =
+                            (data['isVideo'] == true) || videoUrl.isNotEmpty;
+                        final bool isInstagramReel = videoUrl.isNotEmpty &&
+                            videoUrl.toLowerCase().contains('instagram.com');
+
+                        Uint8List? imageBytes;
+                        if (photoBase64.isNotEmpty) {
+                          try {
+                            final cleaned = photoBase64.contains(',')
+                                ? photoBase64.split(',').last
+                                : photoBase64;
+                            imageBytes = base64Decode(cleaned);
+                          } catch (_) {
+                            imageBytes = null;
+                          }
+                        }
+
+                        final String postedDate = _formatPostedDate(
+                          data['createdAt'],
+                        );
 
                         return GestureDetector(
                           onTap: () {
                             _showParentMediaViewerModal(
                               title: title,
                               caption: caption,
-                              photoBase64: photoBase64,
-                              videoUrl: videoUrl,
+                              photoBase64: photoBase64.isNotEmpty ? photoBase64 : null,
+                              videoUrl: videoUrl.isNotEmpty ? videoUrl : null,
+                              postedDate: postedDate,
                             );
                           },
                           child: Container(
-                            width: 180,
                             padding: const EdgeInsets.all(12),
                             decoration: BoxDecoration(
                               color: Colors.white,
                               borderRadius: BorderRadius.circular(12),
-                              border: Border.all(color: kDeepOlive.withOpacity(0.12)),
+                              border: Border.all(
+                                color: kDeepOlive.withOpacity(0.12),
+                              ),
                             ),
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
@@ -2444,20 +4031,23 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
                                   ),
                                   child: ClipRRect(
                                     borderRadius: BorderRadius.circular(8),
-                                    child: hasImage
-                                        ? Image.memory(
-                                            base64Decode(
-                                              photoBase64.contains(',')
-                                                  ? photoBase64.split(',').last
-                                                  : photoBase64,
-                                            ),
+                                    child: Stack(
+                                      fit: StackFit.expand,
+                                      children: [
+                                        if (imageBytes != null)
+                                          Image.memory(
+                                            imageBytes,
                                             fit: BoxFit.cover,
-                                            errorBuilder: (_, __, ___) => const Center(
-                                              child: Icon(Icons.broken_image,
-                                                  color: Colors.grey),
+                                            errorBuilder: (_, __, ___) =>
+                                                const Center(
+                                              child: Icon(
+                                                Icons.broken_image,
+                                                color: Colors.grey,
+                                              ),
                                             ),
                                           )
-                                        : Center(
+                                        else
+                                          Center(
                                             child: Icon(
                                               isInstagramReel
                                                   ? Icons.camera_alt
@@ -2468,22 +4058,72 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
                                               size: 32,
                                             ),
                                           ),
+                                        if (hasVideo)
+                                          Positioned(
+                                            top: 4,
+                                            right: 4,
+                                            child: Container(
+                                              padding: const EdgeInsets.symmetric(
+                                                horizontal: 6,
+                                                vertical: 2,
+                                              ),
+                                              decoration: BoxDecoration(
+                                                color: isInstagramReel
+                                                    ? Colors.pink.shade700
+                                                    : kTerracotta,
+                                                borderRadius:
+                                                    BorderRadius.circular(6),
+                                              ),
+                                              child: Text(
+                                                isInstagramReel ? 'REEL' : 'VIDEO',
+                                                style: GoogleFonts.sourceSans3(
+                                                  fontSize: 9,
+                                                  fontWeight: FontWeight.bold,
+                                                  color: Colors.white,
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                      ],
+                                    ),
                                   ),
                                 ),
                                 const SizedBox(height: 8),
-                                Text(
-                                  title,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: GoogleFonts.sourceSans3(
-                                    fontWeight: FontWeight.bold,
-                                    color: kDeepOlive,
-                                  ),
+                                Row(
+                                  children: [
+                                    Expanded(
+                                      child: Text(
+                                        title,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: GoogleFonts.sourceSans3(
+                                          fontWeight: FontWeight.bold,
+                                          color: kDeepOlive,
+                                        ),
+                                      ),
+                                    ),
+                                    if (postedDate.isNotEmpty) ...[
+                                      const SizedBox(width: 4),
+                                      Text(
+                                        '• $postedDate',
+                                        maxLines: 1,
+                                        style: GoogleFonts.sourceSans3(
+                                          fontSize: 10,
+                                          fontWeight: FontWeight.w600,
+                                          color: kDeepOlive.withOpacity(0.55),
+                                        ),
+                                      ),
+                                    ],
+                                  ],
                                 ),
                                 Text(
                                   caption.isNotEmpty
                                       ? caption
-                                      : (isInstagramReel ? 'Instagram Reel' : 'Class Moment'),
+                                      : (isInstagramReel
+                                          ? 'Instagram Reel'
+                                          : (hasVideo
+                                              ? 'Class Video'
+                                              : 'Class Moment')),
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                   style: GoogleFonts.sourceSans3(
@@ -2543,7 +4183,7 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      'Parenting a Warrior',
+                      'Articles & News',
                       style: GoogleFonts.sourceSans3(
                         fontSize: 18,
                         fontWeight: FontWeight.bold,
@@ -2551,7 +4191,7 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
                       ),
                     ),
                     Text(
-                      'Read articles on character, discipline & home focus.',
+                      'Read Newspapers on character, discipline & home focus.',
                       style: GoogleFonts.sourceSans3(
                         fontSize: 13,
                         color: kWarmCream.withOpacity(0.8),
@@ -2568,6 +4208,561 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
             ],
           ),
         ),
+      ),
+    );
+  }
+
+  Widget _buildParentingArticlesBanner(List<QueryDocumentSnapshot> childrenDocs) {
+    final DateTime? startDate = _resolveParentStartDate(childrenDocs);
+
+    return Card(
+      color: kDeepOlive,
+      elevation: 0,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(16),
+      ),
+      child: InkWell(
+        onTap: () => _showParentingArticlesSheet(startDate: startDate),
+        borderRadius: BorderRadius.circular(16),
+        child: Padding(
+          padding: const EdgeInsets.all(16.0),
+          child: Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: kWarmCream.withOpacity(0.15),
+                  shape: BoxShape.circle,
+                ),
+                child: const Icon(
+                  Icons.auto_stories_rounded,
+                  color: kWarmCream,
+                  size: 28,
+                ),
+              ),
+              const SizedBox(width: 16),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Parenting a Warrior Articles',
+                      style: GoogleFonts.sourceSans3(
+                        fontSize: 18,
+                        fontWeight: FontWeight.bold,
+                        color: kWarmCream,
+                      ),
+                    ),
+                    Text(
+                      'New article unlocks every 14 days as you grow with your warrior.',
+                      style: GoogleFonts.sourceSans3(
+                        fontSize: 13,
+                        color: kWarmCream.withOpacity(0.8),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const Icon(
+                Icons.arrow_forward_ios,
+                color: kWarmCream,
+                size: 16,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _showParentingArticlesSheet({required DateTime? startDate}) {
+    final int elapsedDays = _elapsedDaysSince(startDate);
+
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: kWarmCream,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (sheetCtx) {
+        return DraggableScrollableSheet(
+          initialChildSize: 0.72,
+          minChildSize: 0.45,
+          maxChildSize: 0.92,
+          expand: false,
+          builder: (context, scrollController) {
+            return StreamBuilder<QuerySnapshot>(
+              stream: _firestore.collection('parenting_articles').snapshots(),
+              builder: (context, snapshot) {
+                if (snapshot.connectionState == ConnectionState.waiting) {
+                  return const Center(
+                    child: CircularProgressIndicator(color: kTerracotta),
+                  );
+                }
+
+                final docs = List<QueryDocumentSnapshot>.from(snapshot.data?.docs ?? []);
+                docs.sort((a, b) {
+                  final mapA = a.data() as Map<String, dynamic>;
+                  final mapB = b.data() as Map<String, dynamic>;
+                  final orderA = int.tryParse('${mapA['order'] ?? 0}') ?? 0;
+                  final orderB = int.tryParse('${mapB['order'] ?? 0}') ?? 0;
+                  if (orderA != orderB) return orderA.compareTo(orderB);
+
+                  final dateA = _parseArticleDate(mapA['createdAt']) ?? DateTime(2000);
+                  final dateB = _parseArticleDate(mapB['createdAt']) ?? DateTime(2000);
+                  return dateA.compareTo(dateB);
+                });
+
+                final int unlockedCount = docs.isEmpty
+                    ? 0
+                    : (1 + (elapsedDays ~/ 14)).clamp(1, docs.length);
+                final bool allUnlocked = docs.isNotEmpty && unlockedCount >= docs.length;
+
+                return Padding(
+                  padding: const EdgeInsets.all(20),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Center(
+                        child: Container(
+                          width: 40,
+                          height: 4,
+                          margin: const EdgeInsets.only(bottom: 16),
+                          decoration: BoxDecoration(
+                            color: Colors.grey.shade400,
+                            borderRadius: BorderRadius.circular(2),
+                          ),
+                        ),
+                      ),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Text(
+                            'Parenting a Warrior Articles',
+                            style: GoogleFonts.sourceSans3(
+                              fontSize: 20,
+                              fontWeight: FontWeight.bold,
+                              color: kDeepOlive,
+                            ),
+                          ),
+                          IconButton(
+                            icon: const Icon(Icons.close, color: kDeepOlive),
+                            onPressed: () => Navigator.pop(sheetCtx),
+                          ),
+                        ],
+                      ),
+                      Text(
+                        'Article #1 starts unlocked. A new article unlocks every 14 days.',
+                        style: GoogleFonts.sourceSans3(
+                          fontSize: 13,
+                          color: kDeepOlive.withOpacity(0.7),
+                        ),
+                      ),
+                      if (allUnlocked) ...[
+                        const SizedBox(height: 12),
+                        Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFFFFFBEB),
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(color: const Color(0xFFFDE68A), width: 1.5),
+                          ),
+                          child: Row(
+                            children: [
+                              const Icon(Icons.emoji_events_rounded, color: kTerracotta, size: 22),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Text(
+                                  "You're Now a True Warriors Parent",
+                                  style: GoogleFonts.sourceSans3(
+                                    fontSize: 14,
+                                    fontWeight: FontWeight.bold,
+                                    color: const Color(0xFF78350F),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                      const Divider(height: 20),
+                      Expanded(
+                        child: docs.isEmpty
+                            ? Center(
+                                child: Text(
+                                  'No parenting articles available yet.',
+                                  style: GoogleFonts.sourceSans3(
+                                    color: kDeepOlive.withOpacity(0.6),
+                                  ),
+                                ),
+                              )
+                            : ListView.builder(
+                                controller: scrollController,
+                                itemCount: docs.length,
+                                itemBuilder: (context, index) {
+                                  final data = docs[index].data() as Map<String, dynamic>;
+                                  final String title = (data['title'] ?? 'Parenting Article').toString();
+                                  final String summary =
+                                      (data['summary'] ?? data['subtitle'] ?? '').toString();
+                                  final String body =
+                                      (data['content'] ?? data['body'] ?? summary).toString();
+                                    
+                                  final String? photoBase64 =
+                                      (data['photoBase64'] ?? data['imageBase64'] ?? data['imageUrl'])
+                                          as String?;
+                                  final String edition = (data['edition'] ?? '').toString();
+                                  final String readTime = (data['readTime'] ?? '').toString();
+
+                                  final bool isUnlocked = index == 0 || index < unlockedCount;
+                                  final bool isNextToUnlock = !isUnlocked && index == unlockedCount;
+                                  final int unlockDay = index * 14;
+                                  final int daysLeft = (unlockDay - elapsedDays).clamp(1, 14);
+                                  final String lockedSubtitle = isNextToUnlock
+                                      ? 'Unlocks in $daysLeft ${daysLeft == 1 ? "day" : "days"}'
+                                      : 'Locked';
+
+                                  return Opacity(
+                                    opacity: isUnlocked ? 1.0 : 0.65,
+                                    child: Card(
+                                      color: Colors.white,
+                                      elevation: 0,
+                                      margin: const EdgeInsets.only(bottom: 12),
+                                      shape: RoundedRectangleBorder(
+                                        borderRadius: BorderRadius.circular(14),
+                                        side: BorderSide(
+                                          color: isUnlocked
+                                              ? kDeepOlive.withOpacity(0.14)
+                                              : Colors.grey.shade300,
+                                        ),
+                                      ),
+                                      child: ListTile(
+                                        contentPadding: const EdgeInsets.symmetric(
+                                          horizontal: 14,
+                                          vertical: 8,
+                                        ),
+                                        leading: CircleAvatar(
+                                          backgroundColor: isUnlocked
+                                              ? kTerracotta.withOpacity(0.14)
+                                              : Colors.grey.shade200,
+                                          child: Icon(
+                                            isUnlocked
+                                                ? Icons.menu_book_rounded
+                                                : Icons.lock_outline_rounded,
+                                            color: isUnlocked ? kTerracotta : Colors.grey.shade600,
+                                            size: 20,
+                                          ),
+                                        ),
+                                        title: Text(
+                                          'Article #${index + 1}: $title',
+                                          style: GoogleFonts.sourceSans3(
+                                            fontWeight: FontWeight.bold,
+                                            fontSize: 15,
+                                            color: kDeepOlive,
+                                          ),
+                                        ),
+                                        subtitle: Padding(
+                                          padding: const EdgeInsets.only(top: 4),
+                                          child: Text(
+                                            isUnlocked
+                                                ? (summary.isNotEmpty
+                                                    ? summary
+                                                    : 'Tap to read article')
+                                                : lockedSubtitle,
+                                            maxLines: 2,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: GoogleFonts.sourceSans3(
+                                              fontSize: 12,
+                                              fontWeight: isUnlocked
+                                                  ? FontWeight.normal
+                                                  : FontWeight.w600,
+                                              color: isUnlocked
+                                                  ? kDeepOlive.withOpacity(0.7)
+                                                  : Colors.grey.shade600,
+                                            ),
+                                          ),
+                                        ),
+                                        trailing: Icon(
+                                          isUnlocked
+                                              ? Icons.arrow_forward_ios_rounded
+                                              : Icons.lock_rounded,
+                                          size: 16,
+                                          color: isUnlocked
+                                              ? kTerracotta
+                                              : Colors.grey.shade500,
+                                        ),
+                                        onTap: () {
+                                          if (!isUnlocked) {
+                                            ScaffoldMessenger.of(context).showSnackBar(
+                                              SnackBar(
+                                                content: Text(
+                                                  isNextToUnlock
+                                                      ? 'Article #${index + 1} unlocks in $daysLeft ${daysLeft == 1 ? "day" : "days"}.'
+                                                      : 'Article #${index + 1} is locked.',
+                                                ),
+                                                behavior: SnackBarBehavior.floating,
+                                                duration: const Duration(seconds: 2),
+                                              ),
+                                            );
+                                            return;
+                                          }
+
+                                          _openArticleReaderDialog(
+                                            issueNumber: index + 1,
+                                            title: title,
+                                            content: body,
+                                            photoBase64: photoBase64,
+                                            edition: edition,
+                                            readTime: readTime,
+                                          );
+                                        },
+                                      ),
+                                    ),
+                                  );
+                                },
+                              ),
+                      ),
+                    ],
+                  ),
+                );
+              },
+            );
+          },
+        );
+      },
+    );
+  }
+
+  Widget _buildParentingArticleImage(
+    String? rawImage, {
+    double? height,
+    BoxFit fit = BoxFit.cover,
+  }) {
+    final cleanedSource = (rawImage ?? '').trim();
+    if (cleanedSource.isEmpty) {
+      return const SizedBox.shrink();
+    }
+
+    if (cleanedSource.startsWith('http://') ||
+        cleanedSource.startsWith('https://')) {
+      return Image.network(
+        cleanedSource,
+        width: double.infinity,
+        height: height,
+        fit: fit,
+        errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+      );
+    }
+
+    try {
+      final cleanBase64 = cleanedSource.contains(',')
+          ? cleanedSource.split(',').last.trim()
+          : cleanedSource;
+      final Uint8List bytes = base64Decode(cleanBase64);
+      return Image.memory(
+        bytes,
+        width: double.infinity,
+        height: height,
+        fit: fit,
+        gaplessPlayback: true,
+        errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+      );
+    } catch (_) {
+      return const SizedBox.shrink();
+    }
+  }
+
+  Uint8List? _decodeBase64ImageBytes(String? rawImage) {
+    final cleanedSource = (rawImage ?? '').trim();
+    if (cleanedSource.isEmpty ||
+        cleanedSource.startsWith('http://') ||
+        cleanedSource.startsWith('https://')) {
+      return null;
+    }
+
+    try {
+      final cleanBase64 = cleanedSource.contains(',')
+          ? cleanedSource.split(',').last.trim()
+          : cleanedSource;
+      return base64Decode(cleanBase64);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  void _openFullScreenNetworkPhoto(String imageUrl) {
+    showDialog(
+      context: context,
+      barrierColor: Colors.black.withOpacity(0.92),
+      builder: (fullCtx) => Dialog(
+        backgroundColor: Colors.transparent,
+        insetPadding: EdgeInsets.zero,
+        child: Stack(
+          children: [
+            Positioned.fill(
+              child: InteractiveViewer(
+                minScale: 1.0,
+                maxScale: 4.0,
+                child: Center(
+                  child: Image.network(
+                    imageUrl,
+                    fit: BoxFit.contain,
+                    errorBuilder: (_, __, ___) => const Icon(
+                      Icons.broken_image,
+                      color: Colors.white,
+                      size: 48,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            Positioned(
+              top: 40,
+              right: 16,
+              child: IconButton(
+                icon: const Icon(Icons.close, color: Colors.white, size: 28),
+                onPressed: () => Navigator.pop(fullCtx),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _openArticleReaderDialog({
+    required int issueNumber,
+    required String title,
+    required String content,
+    String? photoBase64,
+    String edition = '',
+    String readTime = '',
+  }) {
+    final trimmedPhoto = (photoBase64 ?? '').trim();
+    final hasPhoto = trimmedPhoto.isNotEmpty;
+    final Uint8List? decodedBytes = _decodeBase64ImageBytes(trimmedPhoto);
+    final bool isNetworkUrl =
+        trimmedPhoto.startsWith('http://') || trimmedPhoto.startsWith('https://');
+    final bool canZoom = decodedBytes != null || isNetworkUrl;
+
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: kWarmCream,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        title: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (edition.isNotEmpty || readTime.isNotEmpty) ...[
+              Text(
+                [
+                  if (edition.isNotEmpty) edition,
+                  if (readTime.isNotEmpty) readTime,
+                ].join(' • '),
+                style: GoogleFonts.sourceSans3(
+                  fontSize: 12,
+                  fontWeight: FontWeight.bold,
+                  color: kTerracotta,
+                ),
+              ),
+              const SizedBox(height: 4),
+            ],
+            Text(
+              'Article #$issueNumber: $title',
+              style: GoogleFonts.sourceSans3(
+                fontWeight: FontWeight.bold,
+                color: kDeepOlive,
+                fontSize: 19,
+              ),
+            ),
+          ],
+        ),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (hasPhoto) ...[
+                GestureDetector(
+                  onTap: !canZoom
+                      ? null
+                      : () {
+                          if (decodedBytes != null) {
+                            _openFullScreenPhoto(decodedBytes);
+                          } else if (isNetworkUrl) {
+                            _openFullScreenNetworkPhoto(trimmedPhoto);
+                          }
+                        },
+                  child: Stack(
+                    alignment: Alignment.bottomRight,
+                    children: [
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(14),
+                        child: _buildParentingArticleImage(
+                          trimmedPhoto,
+                          fit: BoxFit.fitWidth,
+                        ),
+                      ),
+                      if (canZoom)
+                        Container(
+                          margin: const EdgeInsets.all(8),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 4,
+                          ),
+                          decoration: BoxDecoration(
+                            color: Colors.black.withOpacity(0.65),
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const Icon(
+                                Icons.zoom_in_rounded,
+                                color: Colors.white,
+                                size: 16,
+                              ),
+                              const SizedBox(width: 4),
+                              Text(
+                                'Zoom',
+                                style: GoogleFonts.sourceSans3(
+                                  color: Colors.white,
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 14),
+              ],
+              Text(
+                content.isNotEmpty ? content : 'No article text available.',
+                style: GoogleFonts.sourceSans3(
+                  fontSize: 15,
+                  height: 1.5,
+                  color: kDeepOlive.withOpacity(0.85),
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: Text(
+              'Close',
+              style: GoogleFonts.sourceSans3(
+                fontWeight: FontWeight.bold,
+                color: kTerracotta,
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -2727,41 +4922,25 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
       ),
     );
   }
+}
 
-  Widget _buildChildSelectorBar(List<Child> children) {
-    return Container(
-      height: 60,
-      padding: const EdgeInsets.symmetric(vertical: 8),
-      child: ListView.separated(
-        scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.symmetric(horizontal: 16),
-        itemCount: children.length,
-        separatorBuilder: (_, __) => const SizedBox(width: 8),
-        itemBuilder: (context, index) {
-          final child = children[index];
-          final isSelected = child.id == _selectedChildId;
-
-          return ChoiceChip(
-            label: Text(child.name),
-            selected: isSelected,
-            selectedColor: kTerracotta,
-            backgroundColor: Colors.white,
-            labelStyle: GoogleFonts.sourceSans3(
-              color: isSelected ? kWarmCream : kDeepOlive,
-              fontWeight: isSelected ? FontWeight.bold : FontWeight.normal,
-            ),
-            onSelected: (selected) {
-              if (selected) {
-                setState(() {
-                  _selectedChildId = child.id;
-                });
-              }
-            },
-          );
-        },
-      ),
-    );
+String _formatPostedDate(dynamic rawTimestamp) {
+  DateTime? date;
+  if (rawTimestamp is Timestamp) {
+    date = rawTimestamp.toDate();
+  } else if (rawTimestamp is DateTime) {
+    date = rawTimestamp;
+  } else if (rawTimestamp is String) {
+    date = DateTime.tryParse(rawTimestamp);
   }
+
+  if (date == null) return '';
+
+  const months = [
+    'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+    'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'
+  ];
+  return '${date.day} ${months[date.month - 1]} ${date.year}';
 }
 
 class NotificationsFeedScreen extends StatelessWidget {
@@ -2923,5 +5102,33 @@ class NotificationsFeedScreen extends StatelessWidget {
               },
             ),
     );
+  }
+
+  Widget _buildEventImage(String? base64String, {double height = 180}) {
+    if (base64String == null || base64String.trim().isEmpty) {
+      return const SizedBox.shrink();
+    }
+
+    try {
+      final cleanBase64 = base64String.contains(',')
+          ? base64String.split(',').last.trim()
+          : base64String.trim();
+
+      final bytes = base64Decode(cleanBase64);
+
+      return ClipRRect(
+        borderRadius: BorderRadius.circular(12),
+        child: Image.memory(
+          bytes,
+          width: double.infinity,
+          height: height,
+          fit: BoxFit.cover,
+          gaplessPlayback: true,
+          errorBuilder: (context, error, stackTrace) => const SizedBox.shrink(),
+        ),
+      );
+    } catch (e) {
+      return const SizedBox.shrink();
+    }
   }
 }

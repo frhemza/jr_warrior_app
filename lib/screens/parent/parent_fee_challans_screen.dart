@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:typed_data';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
@@ -22,6 +23,9 @@ class _ParentFeeChallansScreenState extends State<ParentFeeChallansScreen>
     with SingleTickerProviderStateMixin {
   final ImagePicker _picker = ImagePicker();
   late TabController _tabController;
+  final Map<String, Uint8List> _decodedReceiptCache = {};
+  Map<String, dynamic>? _cachedBankDetails;
+  String? _uploadingChallanId;
 
   @override
   void initState() {
@@ -35,34 +39,68 @@ class _ParentFeeChallansScreenState extends State<ParentFeeChallansScreen>
     super.dispose();
   }
 
+  Uint8List? _getReceiptBytes(String docId, String? rawBase64) {
+    if (rawBase64 == null || rawBase64.isEmpty) return null;
+    final cacheKey = '$docId::${rawBase64.hashCode}';
+    final cached = _decodedReceiptCache[cacheKey];
+    if (cached != null) return cached;
+
+    try {
+      final clean = rawBase64.contains(',') ? rawBase64.split(',').last : rawBase64;
+      final bytes = base64Decode(clean);
+      _decodedReceiptCache[cacheKey] = bytes;
+      return bytes;
+    } catch (_) {
+      return null;
+    }
+  }
+
   Future<void> _uploadReceipt(String challanId) async {
-    final XFile? image = await _picker.pickImage(
-      source: ImageSource.gallery,
-      maxWidth: 1024,
-      imageQuality: 80,
-    );
-
-    if (image == null) return;
-
-    final bytes = await image.readAsBytes();
-    final base64Image = base64Encode(bytes);
-
-    await FirebaseFirestore.instance
-        .collection('fee_challans')
-        .doc(challanId)
-        .update({
-      'receiptBase64': base64Image,
-      'status': 'pending',
-      'submittedAt': FieldValue.serverTimestamp(),
-    });
-
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Payment receipt submitted! Status set to PENDING.'),
-          behavior: SnackBarBehavior.floating,
-        ),
+    try {
+      final XFile? image = await _picker.pickImage(
+        source: ImageSource.gallery,
+        maxWidth: 900,
+        imageQuality: 75,
       );
+
+      if (image == null) return;
+
+      setState(() => _uploadingChallanId = challanId);
+
+      final bytes = await image.readAsBytes();
+      final base64Image = base64Encode(bytes);
+
+      await FirebaseFirestore.instance
+          .collection('fee_challans')
+          .doc(challanId)
+          .update({
+        'receiptBase64': base64Image,
+        'status': 'pending',
+        'submittedAt': FieldValue.serverTimestamp(),
+      });
+
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Payment receipt submitted! Status set to PENDING.'),
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Failed to upload receipt: $e'),
+            backgroundColor: Colors.red,
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _uploadingChallanId = null);
+      }
     }
   }
 
@@ -516,6 +554,9 @@ ${iban.isNotEmpty && iban != accountNumber ? 'IBAN: $iban\n' : ''}${mobileAccoun
               statusText = 'PAID';
             }
 
+            final receiptBytes = _getReceiptBytes(doc.id, receiptBase64);
+            final isThisUploading = _uploadingChallanId == doc.id;
+
             return Padding(
               padding: const EdgeInsets.only(bottom: 12.0),
               child: Card(
@@ -588,18 +629,15 @@ ${iban.isNotEmpty && iban != accountNumber ? 'IBAN: $iban\n' : ''}${mobileAccoun
                         ],
                       ),
                       const SizedBox(height: 12),
-                      if (receiptBase64 != null && receiptBase64.isNotEmpty) ...[
+                      if (receiptBytes != null) ...[
                         ClipRRect(
                           borderRadius: BorderRadius.circular(8),
                           child: Image.memory(
-                            base64Decode(
-                              receiptBase64.contains(',')
-                                  ? receiptBase64.split(',').last
-                                  : receiptBase64,
-                            ),
+                            receiptBytes,
                             height: 180,
                             width: double.infinity,
                             fit: BoxFit.contain,
+                            gaplessPlayback: true,
                           ),
                         ),
                         const SizedBox(height: 12),
@@ -608,12 +646,20 @@ ${iban.isNotEmpty && iban != accountNumber ? 'IBAN: $iban\n' : ''}${mobileAccoun
                         SizedBox(
                           width: double.infinity,
                           child: ElevatedButton.icon(
-                            onPressed: () => _uploadReceipt(doc.id),
-                            icon: const Icon(Icons.upload_file),
+                            onPressed: isThisUploading ? null : () => _uploadReceipt(doc.id),
+                            icon: isThisUploading
+                                ? const SizedBox(
+                                    width: 16,
+                                    height: 16,
+                                    child: CircularProgressIndicator(strokeWidth: 2),
+                                  )
+                                : const Icon(Icons.upload_file),
                             label: Text(
-                              receiptBase64 == null
-                                  ? 'Upload Payment Receipt'
-                                  : 'Re-upload Payment Receipt',
+                              isThisUploading
+                                  ? 'Uploading Receipt...'
+                                  : (receiptBase64 == null
+                                      ? 'Upload Payment Receipt'
+                                      : 'Re-upload Payment Receipt'),
                             ),
                           ),
                         ),

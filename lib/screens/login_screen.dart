@@ -2,6 +2,8 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
+import 'package:url_launcher/url_launcher.dart';
+import '../utils/fcm_service.dart';
 
 enum UserRole { coach, parent }
 
@@ -24,23 +26,45 @@ class _LoginScreenState extends State<LoginScreen> {
   bool _isLoading = false;
   bool _obscurePassword = true;
 
+  // Branch selection state
+  String? _selectedBranch;
+  final List<String> _branches = [
+    'Tipu Sultan',
+    'FPS Muhammad Ali Society',
+    'FPS Defense Campus',
+  ];
+
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      final rawUrl = Uri.base.toString();
-      final uri = Uri.base;
+    _detectRoleFromUrl();
+  }
 
-      final isCoachLink = rawUrl.contains('role=coach') ||
-          uri.queryParameters['role'] == 'coach' ||
-          uri.fragment.contains('role=coach');
+  void _detectRoleFromUrl() {
+    final rawUrl = Uri.base.toString().toLowerCase();
+    final uri = Uri.base;
 
-      if (isCoachLink) {
-        setState(() {
-          _role = UserRole.coach;
-        });
-      }
-    });
+    // Also parse fragment as a URI in case Flutter web hash routing puts query params after '#'
+    final fragmentUri = uri.fragment.isNotEmpty ? Uri.tryParse(uri.fragment) : null;
+
+    final isCoachLink = uri.queryParameters['role']?.toLowerCase() == 'coach' ||
+        fragmentUri?.queryParameters['role']?.toLowerCase() == 'coach' ||
+        rawUrl.contains('role=coach') ||
+        uri.path.toLowerCase().contains('coach');
+
+    final isSignupLink = uri.queryParameters['mode']?.toLowerCase() == 'signup' ||
+        uri.queryParameters['signup']?.toLowerCase() == 'true' ||
+        fragmentUri?.queryParameters['mode']?.toLowerCase() == 'signup' ||
+        rawUrl.contains('mode=signup') ||
+        uri.path.toLowerCase().contains('register');
+
+    if (isCoachLink) {
+      _role = UserRole.coach;
+      _isCreateAccount = true;
+    } else if (isSignupLink) {
+      _role = UserRole.parent;
+      _isCreateAccount = true;
+    }
   }
 
   @override
@@ -95,6 +119,24 @@ class _LoginScreenState extends State<LoginScreen> {
         return 'Too many attempts. Please wait and try again.';
       default:
         return error.message ?? 'Something went wrong. Please try again.';
+    }
+  }
+
+  Future<void> _requestInviteOnWhatsApp() async {
+    const phoneNumber = "923312277735";
+    final message = Uri.encodeComponent(
+      "Assalam-o-Alaikum Sir Suhaib, I am a parent at Jr. Warrior and would like to request an invite link to create my account on the app.",
+    );
+    final whatsappUrl = Uri.parse("https://wa.me/$phoneNumber?text=$message");
+
+    try {
+      if (await canLaunchUrl(whatsappUrl)) {
+        await launchUrl(whatsappUrl, mode: LaunchMode.externalApplication);
+      } else {
+        _showError('Could not open WhatsApp. Please contact your coach directly.');
+      }
+    } catch (_) {
+      _showError('Could not open WhatsApp.');
     }
   }
 
@@ -190,35 +232,36 @@ class _LoginScreenState extends State<LoginScreen> {
         }
 
         final fullName = _fullNameController.text.trim();
-        await user.updateDisplayName(fullName);
+        final roleString = _role == UserRole.coach ? 'coach' : 'parent';
 
-        // Save user profile directly to Firestore
+        // Write Firestore user profile immediately so auth listeners read the exact role
         await FirebaseFirestore.instance.collection('users').doc(user.uid).set({
           'uid': user.uid,
-          'role': _role.name,
+          'role': roleString,
           'name': fullName,
           'fullName': fullName,
           'phone': formattedPhone,
           'parentPhone': formattedPhone,
           'email': email,
+          'branch': _role == UserRole.coach ? null : _selectedBranch,
           'createdAt': FieldValue.serverTimestamp(),
         });
+
+        await user.updateDisplayName(fullName);
       } else {
         await FirebaseAuth.instance.signInWithEmailAndPassword(
           email: email,
           password: password,
         );
+
+        await FcmService.registerDeviceToken();
       }
     } on FirebaseAuthException catch (error) {
       _showError(_messageForAuthError(error));
     } on FirebaseException catch (error) {
       _showError(error.message ?? 'Unable to save your profile. Please try again.');
-    } catch (_) {
-      _showError(
-        _isCreateAccount
-            ? 'Unable to create your account. Please try again.'
-            : 'Unable to sign in. Please try again.',
-      );
+    } catch (e) {
+      _showError(e.toString().replaceAll('Exception: ', ''));
     } finally {
       if (mounted) {
         setState(() {
@@ -243,11 +286,9 @@ class _LoginScreenState extends State<LoginScreen> {
         ? (isCoachMode ? 'Create a Coach account' : 'Create your parent account')
         : 'Sign in to continue';
     final actionLabel = _isCreateAccount ? 'Create Account' : 'Sign In';
-    final switchLabel = _isCreateAccount
-        ? 'Already have an account? Sign In'
-        : 'Need an account? Create Account';
 
     return Scaffold(
+      backgroundColor: Colors.white,
       body: SafeArea(
         child: Center(
           child: ConstrainedBox(
@@ -259,10 +300,10 @@ class _LoginScreenState extends State<LoginScreen> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    const Icon(
-                      Icons.shield_outlined,
-                      size: 56,
-                      color: Color(0xFFC85A32),
+                    Image.asset(
+                      'assets/images/jr_w_logo.png',
+                      height: 110,
+                      fit: BoxFit.contain,
                     ),
                     const SizedBox(height: 12),
                     Text(
@@ -362,6 +403,38 @@ class _LoginScreenState extends State<LoginScreen> {
                         },
                       ),
                       const SizedBox(height: 16),
+                      // Show Branch Dropdown ONLY for parent registration
+                      if (!isCoachMode) ...[
+                        DropdownButtonFormField<String>(
+                          value: _selectedBranch,
+                          decoration: InputDecoration(
+                            labelText: 'Branch',
+                            prefixIcon: Icon(Icons.location_city_outlined, color: colors.primary),
+                          ),
+                          hint: const Text('Select your branch'),
+                          items: _branches.map((String branch) {
+                            return DropdownMenuItem<String>(
+                              value: branch,
+                              child: Text(branch),
+                            );
+                          }).toList(),
+                          onChanged: _isLoading
+                              ? null
+                              : (String? newValue) {
+                                  setState(() {
+                                    _selectedBranch = newValue;
+                                  });
+                                },
+                          validator: (value) {
+                            if (!_isCreateAccount || isCoachMode) return null;
+                            if (value == null || value.isEmpty) {
+                              return 'Please select a branch';
+                            }
+                            return null;
+                          },
+                        ),
+                        const SizedBox(height: 16),
+                      ],
                     ],
                     TextFormField(
                       controller: _emailController,
@@ -446,10 +519,35 @@ class _LoginScreenState extends State<LoginScreen> {
                           : Text(actionLabel),
                     ),
                     const SizedBox(height: 12),
-                    TextButton(
-                      onPressed: _isLoading ? null : _toggleMode,
-                      child: Text(switchLabel),
-                    ),
+                    if (_isCreateAccount)
+                      TextButton(
+                        onPressed: _isLoading ? null : _toggleMode,
+                        child: const Text('Already have an account? Sign In'),
+                      )
+                    else
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Text(
+                            'New here? ',
+                            style: GoogleFonts.sourceSans3(
+                              color: colors.primary.withValues(alpha: 0.7),
+                              fontSize: 14,
+                            ),
+                          ),
+                          GestureDetector(
+                            onTap: _isLoading ? null : _requestInviteOnWhatsApp,
+                            child: Text(
+                              'Ask your coach for an invite',
+                              style: GoogleFonts.sourceSans3(
+                                color: const Color(0xFFC85A32),
+                                fontWeight: FontWeight.bold,
+                                fontSize: 14,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
                   ],
                 ),
               ),
