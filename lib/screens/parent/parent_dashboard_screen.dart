@@ -1313,103 +1313,81 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
     );
   }
 
-  void _showParentMediaViewerModal({
-    required String title,
-    required String caption,
-    required String? photoBase64,
-    required String? videoUrl,
-    String postedDate = '',
+  void _showInstagramMomentsFeedModal({
+    required List<QueryDocumentSnapshot> docs,
+    required int initialIndex,
   }) {
-    final String trimmedPhoto = (photoBase64 ?? '').trim();
-    final String trimmedVideoUrl = (videoUrl ?? '').trim();
-    final bool hasImage = trimmedPhoto.isNotEmpty;
-    final bool hasVideoUrl = trimmedVideoUrl.isNotEmpty;
-    final bool isInstagramReel =
-        hasVideoUrl && trimmedVideoUrl.toLowerCase().contains('instagram.com');
-    final bool isUploadedVideo =
-        hasVideoUrl && trimmedVideoUrl.contains('firebasestorage.googleapis.com');
-
-    final Uint8List? imageBytes =
-        hasImage ? _decodeCachedBytes(trimmedPhoto) : null;
-
-    Future<void> openVideoLink() async {
-      final Uri? uri = Uri.tryParse(trimmedVideoUrl);
-      if (uri == null) {
-        if (context.mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('Invalid video link.')),
-          );
-        }
-        return;
-      }
-
-      try {
-        final bool launched = await launchUrl(
-          uri,
-          mode: kIsWeb
-              ? LaunchMode.platformDefault
-              : LaunchMode.externalApplication,
-        );
-        if (!launched && context.mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('Could not open video: $trimmedVideoUrl')),
-          );
-        }
-      } catch (_) {
-        if (context.mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('Could not open video: $trimmedVideoUrl')),
-          );
-        }
-      }
-    }
+    final targetKey = GlobalKey();
+    bool hasScrolledToInitial = false;
 
     showDialog(
       context: context,
-      builder: (modalCtx) => Dialog(
-        backgroundColor: kWarmCream,
-        insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 24),
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(20),
-        ),
-        child: Container(
-          constraints: const BoxConstraints(maxWidth: 550),
-          child: SingleChildScrollView(
+      builder: (modalCtx) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!hasScrolledToInitial && targetKey.currentContext != null) {
+            hasScrolledToInitial = true;
+            Scrollable.ensureVisible(
+              targetKey.currentContext!,
+              duration: Duration.zero,
+              alignment: 0.0,
+            );
+          }
+        });
+
+        return Dialog(
+          backgroundColor: kWarmCream,
+          insetPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 20),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(20),
+          ),
+          child: Container(
+            constraints: BoxConstraints(
+              maxWidth: 550,
+              maxHeight: MediaQuery.of(context).size.height * 0.88,
+            ),
             child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 Padding(
-                  padding: const EdgeInsets.fromLTRB(20, 14, 10, 10),
+                  padding: const EdgeInsets.fromLTRB(18, 12, 8, 8),
                   child: Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              title,
-                              style: GoogleFonts.sourceSans3(
-                                fontSize: 19,
-                                fontWeight: FontWeight.bold,
-                                color: kDeepOlive,
-                              ),
+                      Row(
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.all(6),
+                            decoration: BoxDecoration(
+                              color: kTerracotta.withOpacity(0.12),
+                              shape: BoxShape.circle,
                             ),
-                            if (postedDate.isNotEmpty) ...[
-                              const SizedBox(height: 2),
+                            child: const Icon(
+                              Icons.photo_library_rounded,
+                              color: kTerracotta,
+                              size: 18,
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                          Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
                               Text(
-                                'Posted on $postedDate',
+                                'Class Moments',
                                 style: GoogleFonts.sourceSans3(
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w600,
-                                  color: kDeepOlive.withOpacity(0.55),
+                                  fontSize: 18,
+                                  fontWeight: FontWeight.bold,
+                                  color: kDeepOlive,
+                                ),
+                              ),
+                              Text(
+                                'Scroll to view more moments',
+                                style: GoogleFonts.sourceSans3(
+                                  fontSize: 11.5,
+                                  color: kDeepOlive.withOpacity(0.6),
                                 ),
                               ),
                             ],
-                          ],
-                        ),
+                          ),
+                        ],
                       ),
                       IconButton(
                         icon: const Icon(Icons.close, color: kDeepOlive),
@@ -1418,208 +1396,295 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
                     ],
                   ),
                 ),
-                if (hasImage)
-                  Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 16),
-                    child: imageBytes != null
-                        ? GestureDetector(
-                            onTap: () => _openFullScreenPhoto(imageBytes!),
-                            child: Center(
-                              child: ClipRRect(
-                                borderRadius: BorderRadius.circular(14),
-                                child: ConstrainedBox(
-                                  constraints: BoxConstraints(
-                                    maxHeight:
-                                        MediaQuery.of(context).size.height * 0.62,
-                                  ),
-                                  child: Image.memory(
-                                    imageBytes,
-                                    fit: BoxFit.contain,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          )
-                        : Container(
-                            height: 180,
-                            decoration: BoxDecoration(
-                              color: kDeepOlive.withOpacity(0.08),
-                              borderRadius: BorderRadius.circular(14),
-                            ),
-                            child: const Center(
-                              child: Icon(
-                                Icons.broken_image,
-                                color: kDeepOlive,
-                                size: 48,
+                Divider(height: 1, color: kDeepOlive.withOpacity(0.12)),
+                Expanded(
+                  child: SingleChildScrollView(
+                    padding: const EdgeInsets.only(bottom: 16),
+                    child: Column(
+                      children: List.generate(docs.length, (index) {
+                        final data = docs[index].data() as Map<String, dynamic>;
+                        final String title =
+                            (data['title'] ?? 'Class Moment').toString().trim();
+                        final String caption =
+                            (data['caption'] ?? '').toString().trim();
+                        final String trimmedPhoto =
+                            (data['photoBase64'] ?? '').toString().trim();
+                        final String trimmedVideoUrl =
+                            (data['videoUrl'] ?? '').toString().trim();
+                        final String postedDate =
+                            _formatPostedDate(data['createdAt']);
+
+                        final bool hasImage = trimmedPhoto.isNotEmpty;
+                        final bool hasVideoUrl = trimmedVideoUrl.isNotEmpty;
+                        final bool isInstagramReel = hasVideoUrl &&
+                            trimmedVideoUrl
+                                .toLowerCase()
+                                .contains('instagram.com');
+                        final bool isUploadedVideo = hasVideoUrl &&
+                            trimmedVideoUrl
+                                .contains('firebasestorage.googleapis.com');
+
+                        final Uint8List? imageBytes =
+                            hasImage ? _decodeCachedBytes(trimmedPhoto) : null;
+
+                        return Container(
+                          key: index == initialIndex ? targetKey : null,
+                          decoration: BoxDecoration(
+                            color: Colors.white,
+                            border: Border(
+                              bottom: BorderSide(
+                                color: kDeepOlive.withOpacity(0.12),
+                                width: 6,
                               ),
                             ),
                           ),
-                  )
-                else if (hasVideoUrl)
-                  Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 16),
-                    child: ClipRRect(
-                      borderRadius: BorderRadius.circular(14),
-                      child: Container(
-                        width: double.infinity,
-                        color: kDeepOlive,
-                        padding: const EdgeInsets.all(24.0),
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            InkWell(
-                              onTap: openVideoLink,
-                              borderRadius: BorderRadius.circular(50),
-                              child: Container(
-                                padding: const EdgeInsets.all(16),
-                                decoration: BoxDecoration(
-                                  color: isInstagramReel
-                                      ? Colors.pink.shade700
-                                      : kTerracotta,
-                                  shape: BoxShape.circle,
-                                ),
-                                child: Icon(
-                                  isInstagramReel
-                                      ? Icons.camera_alt_outlined
-                                      : Icons.play_arrow_rounded,
-                                  color: Colors.white,
-                                  size: 40,
-                                ),
-                              ),
-                            ),
-                            const SizedBox(height: 16),
-                            Text(
-                              isInstagramReel
-                                  ? 'Instagram Reel'
-                                  : 'Class Highlight Video',
-                              style: GoogleFonts.sourceSans3(
-                                color: kWarmCream,
-                                fontWeight: FontWeight.bold,
-                                fontSize: 18,
-                              ),
-                            ),
-                            const SizedBox(height: 6),
-                            Text(
-                              isUploadedVideo
-                                  ? 'Uploaded class clip • Tap below to play'
-                                  : trimmedVideoUrl,
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                              textAlign: TextAlign.center,
-                              style: GoogleFonts.sourceSans3(
-                                color: kWarmCream.withOpacity(0.75),
-                                fontSize: 12.5,
-                              ),
-                            ),
-                            const SizedBox(height: 20),
-                            ElevatedButton.icon(
-                              style: ElevatedButton.styleFrom(
-                                backgroundColor: isInstagramReel
-                                    ? Colors.pink.shade600
-                                    : kTerracotta,
-                                foregroundColor: Colors.white,
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 22,
-                                  vertical: 12,
-                                ),
-                                shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(30),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              // Instagram-style Post Header
+                              Padding(
+                                padding:
+                                    const EdgeInsets.fromLTRB(14, 12, 14, 10),
+                                child: Row(
+                                  children: [
+                                    CircleAvatar(
+                                      radius: 16,
+                                      backgroundColor: kDeepOlive,
+                                      child: Text(
+                                        'JW',
+                                        style: GoogleFonts.sourceSans3(
+                                          color: kWarmCream,
+                                          fontWeight: FontWeight.bold,
+                                          fontSize: 11,
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 10),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          Text(
+                                            title,
+                                            style: GoogleFonts.sourceSans3(
+                                              fontSize: 15,
+                                              fontWeight: FontWeight.bold,
+                                              color: kDeepOlive,
+                                            ),
+                                          ),
+                                          if (postedDate.isNotEmpty)
+                                            Text(
+                                              'Posted on $postedDate',
+                                              style: GoogleFonts.sourceSans3(
+                                                fontSize: 11.5,
+                                                fontWeight: FontWeight.w600,
+                                                color: kDeepOlive
+                                                    .withOpacity(0.55),
+                                              ),
+                                            ),
+                                        ],
+                                      ),
+                                    ),
+                                  ],
                                 ),
                               ),
-                              icon: Icon(
-                                isUploadedVideo
-                                    ? Icons.play_circle_fill_rounded
-                                    : Icons.open_in_new,
-                                size: 18,
-                              ),
-                              label: Text(
-                                isInstagramReel
-                                    ? 'Open Reel on Instagram'
-                                    : (isUploadedVideo
-                                        ? 'Play Class Video'
-                                        : 'Watch Video'),
-                                style: GoogleFonts.sourceSans3(
-                                  fontWeight: FontWeight.bold,
+                              // Full-bleed Media
+                              if (hasImage && imageBytes != null)
+                                GestureDetector(
+                                  onTap: () =>
+                                      _openFullScreenPhoto(imageBytes),
+                                  child: Stack(
+                                    alignment: Alignment.bottomRight,
+                                    children: [
+                                      Image.memory(
+                                        imageBytes,
+                                        width: double.infinity,
+                                        fit: BoxFit.fitWidth,
+                                        gaplessPlayback: true,
+                                      ),
+                                      Container(
+                                        margin: const EdgeInsets.all(10),
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 8,
+                                          vertical: 4,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: Colors.black.withOpacity(0.6),
+                                          borderRadius:
+                                              BorderRadius.circular(8),
+                                        ),
+                                        child: Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            const Icon(
+                                              Icons.fullscreen_rounded,
+                                              color: Colors.white,
+                                              size: 14,
+                                            ),
+                                            const SizedBox(width: 4),
+                                            Text(
+                                              'Tap to zoom',
+                                              style: GoogleFonts.sourceSans3(
+                                                color: Colors.white,
+                                                fontSize: 11,
+                                                fontWeight: FontWeight.w600,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                )
+                              else if (hasVideoUrl)
+                                Container(
+                                  width: double.infinity,
+                                  color: kDeepOlive,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 20,
+                                    vertical: 28,
+                                  ),
+                                  child: Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      InkWell(
+                                        onTap: () => _downloadOrOpenVideo(
+                                            trimmedVideoUrl),
+                                        borderRadius: BorderRadius.circular(50),
+                                        child: Container(
+                                          padding: const EdgeInsets.all(16),
+                                          decoration: BoxDecoration(
+                                            color: isInstagramReel
+                                                ? Colors.pink.shade700
+                                                : kTerracotta,
+                                            shape: BoxShape.circle,
+                                          ),
+                                          child: Icon(
+                                            isInstagramReel
+                                                ? Icons.camera_alt_outlined
+                                                : Icons.play_arrow_rounded,
+                                            color: Colors.white,
+                                            size: 38,
+                                          ),
+                                        ),
+                                      ),
+                                      const SizedBox(height: 12),
+                                      Text(
+                                        isInstagramReel
+                                            ? 'Instagram Reel'
+                                            : 'Class Highlight Video',
+                                        style: GoogleFonts.sourceSans3(
+                                          color: kWarmCream,
+                                          fontWeight: FontWeight.bold,
+                                          fontSize: 17,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 14),
+                                      ElevatedButton.icon(
+                                        style: ElevatedButton.styleFrom(
+                                          backgroundColor: isInstagramReel
+                                              ? Colors.pink.shade600
+                                              : kTerracotta,
+                                          foregroundColor: Colors.white,
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 20,
+                                            vertical: 10,
+                                          ),
+                                          shape: RoundedRectangleBorder(
+                                            borderRadius:
+                                                BorderRadius.circular(30),
+                                          ),
+                                        ),
+                                        icon: Icon(
+                                          isUploadedVideo
+                                              ? Icons.play_circle_fill_rounded
+                                              : Icons.open_in_new,
+                                          size: 18,
+                                        ),
+                                        label: Text(
+                                          isInstagramReel
+                                              ? 'Open Reel on Instagram'
+                                              : (isUploadedVideo
+                                                  ? 'Play Class Video'
+                                                  : 'Watch Video'),
+                                          style: GoogleFonts.sourceSans3(
+                                            fontWeight: FontWeight.bold,
+                                          ),
+                                        ),
+                                        onPressed: () => _downloadOrOpenVideo(
+                                            trimmedVideoUrl),
+                                      ),
+                                    ],
+                                  ),
+                                )
+                              else
+                                Container(
+                                  height: 180,
+                                  color: kDeepOlive.withOpacity(0.08),
+                                  child: Center(
+                                    child: Icon(
+                                      Icons.image_not_supported_outlined,
+                                      color: kDeepOlive.withOpacity(0.45),
+                                      size: 44,
+                                    ),
+                                  ),
+                                ),
+                              // Instagram-style Caption & Date Footer
+                              Padding(
+                                padding:
+                                    const EdgeInsets.fromLTRB(14, 12, 14, 14),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    if (caption.isNotEmpty)
+                                      RichText(
+                                        text: TextSpan(
+                                          style: GoogleFonts.sourceSans3(
+                                            fontSize: 14.5,
+                                            height: 1.4,
+                                            color: kDeepOlive.withOpacity(0.9),
+                                          ),
+                                          children: [
+                                            TextSpan(
+                                              text: '$title  ',
+                                              style: const TextStyle(
+                                                fontWeight: FontWeight.bold,
+                                                color: kDeepOlive,
+                                              ),
+                                            ),
+                                            TextSpan(text: caption),
+                                          ],
+                                        ),
+                                      ),
+                                    if (postedDate.isNotEmpty) ...[
+                                      SizedBox(
+                                          height: caption.isNotEmpty ? 6 : 0),
+                                      Text(
+                                        postedDate.toUpperCase(),
+                                        style: GoogleFonts.sourceSans3(
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.bold,
+                                          letterSpacing: 0.4,
+                                          color: kDeepOlive.withOpacity(0.5),
+                                        ),
+                                      ),
+                                    ],
+                                  ],
                                 ),
                               ),
-                              onPressed: openVideoLink,
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  )
-                else
-                  Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 16),
-                    child: Container(
-                      height: 160,
-                      decoration: BoxDecoration(
-                        color: kDeepOlive.withOpacity(0.08),
-                        borderRadius: BorderRadius.circular(14),
-                      ),
-                      child: Center(
-                        child: Icon(
-                          Icons.movie_outlined,
-                          color: kDeepOlive.withOpacity(0.45),
-                          size: 48,
-                        ),
-                      ),
+                            ],
+                          ),
+                        );
+                      }),
                     ),
                   ),
-                if (caption.isNotEmpty)
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(20, 14, 20, 12),
-                    child: Text(
-                      caption,
-                      style: GoogleFonts.sourceSans3(
-                        fontSize: 15,
-                        height: 1.45,
-                        color: kDeepOlive.withOpacity(0.85),
-                      ),
-                    ),
-                  ),
-                if (imageBytes == null && hasVideoUrl)
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(20, 4, 20, 20),
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.end,
-                      children: [
-                        OutlinedButton.icon(
-                          onPressed: () =>
-                              _downloadOrOpenVideo(trimmedVideoUrl),
-                          style: OutlinedButton.styleFrom(
-                            foregroundColor: kDeepOlive,
-                            side: BorderSide(
-                              color: kDeepOlive.withOpacity(0.3),
-                            ),
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 16,
-                              vertical: 10,
-                            ),
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(12),
-                            ),
-                          ),
-                          icon: const Icon(Icons.open_in_new_rounded, size: 18),
-                          label: Text(
-                            isInstagramReel ? 'Open Reel' : 'Open Video',
-                            style: GoogleFonts.sourceSans3(
-                              fontWeight: FontWeight.bold,
-                              fontSize: 14,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  )
-                else
-                  const SizedBox(height: 18),
+                ),
               ],
             ),
           ),
-        ),
-      ),
+        );
+      },
     );
   }
 
@@ -4315,252 +4380,179 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
                   return timeB.compareTo(timeA);
                 });
 
-                return Padding(
-                  padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Center(
-                        child: Container(
-                          width: 40,
-                          height: 4,
-                          margin: const EdgeInsets.only(bottom: 14),
-                          decoration: BoxDecoration(
-                            color: kDeepOlive.withOpacity(0.25),
-                            borderRadius: BorderRadius.circular(2),
-                          ),
-                        ),
-                      ),
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(20, 12, 12, 4),
+                      child: Column(
                         children: [
-                          Text(
-                            'Class Moments',
-                            style: GoogleFonts.sourceSans3(
-                              fontSize: 20,
-                              fontWeight: FontWeight.bold,
-                              color: kDeepOlive,
+                          Center(
+                            child: Container(
+                              width: 40,
+                              height: 4,
+                              margin: const EdgeInsets.only(bottom: 10),
+                              decoration: BoxDecoration(
+                                color: kDeepOlive.withOpacity(0.25),
+                                borderRadius: BorderRadius.circular(2),
+                              ),
                             ),
                           ),
-                          IconButton(
-                            icon: const Icon(Icons.close, color: kDeepOlive),
-                            onPressed: () => Navigator.pop(sheetCtx),
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              Row(
+                                children: [
+                                  Text(
+                                    'Class Moments',
+                                    style: GoogleFonts.sourceSans3(
+                                      fontSize: 20,
+                                      fontWeight: FontWeight.bold,
+                                      color: kDeepOlive,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 8,
+                                      vertical: 2,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: kDeepOlive.withOpacity(0.08),
+                                      borderRadius: BorderRadius.circular(10),
+                                    ),
+                                    child: Text(
+                                      '${docs.length} posts',
+                                      style: GoogleFonts.sourceSans3(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w600,
+                                        color: kDeepOlive.withOpacity(0.7),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              IconButton(
+                                icon: const Icon(Icons.close, color: kDeepOlive),
+                                onPressed: () => Navigator.pop(sheetCtx),
+                              ),
+                            ],
                           ),
                         ],
                       ),
-                      const Divider(height: 16),
-                      Expanded(
-                        child: docs.isEmpty
-                            ? Center(
-                                child: Text(
-                                  'No class highlights or moment clips posted yet.',
-                                  style: GoogleFonts.sourceSans3(
-                                    color: kDeepOlive.withOpacity(0.6),
-                                  ),
+                    ),
+                    Divider(height: 1, color: kDeepOlive.withOpacity(0.12)),
+                    Expanded(
+                      child: docs.isEmpty
+                          ? Center(
+                              child: Text(
+                                'No class highlights or moment clips posted yet.',
+                                style: GoogleFonts.sourceSans3(
+                                  color: kDeepOlive.withOpacity(0.6),
                                 ),
-                              )
-                            : GridView.builder(
-                                controller: scrollController,
-                                gridDelegate:
-                                    const SliverGridDelegateWithFixedCrossAxisCount(
-                                  crossAxisCount: 2,
-                                  mainAxisSpacing: 12,
-                                  crossAxisSpacing: 12,
-                                  childAspectRatio: 0.92,
-                                ),
-                                itemCount: docs.length,
-                                itemBuilder: (context, index) {
-                                  final data = docs[index].data()
-                                      as Map<String, dynamic>;
-                                  final String title =
-                                      (data['title'] ?? 'Class Moment')
-                                          .toString();
-                                  final String caption =
-                                      (data['caption'] ?? '').toString().trim();
-                                  final String photoBase64 =
-                                      (data['photoBase64'] ?? '')
-                                          .toString()
-                                          .trim();
-                                  final String videoUrl =
-                                      (data['videoUrl'] ?? '')
-                                          .toString()
-                                          .trim();
-
-                                  final bool hasVideo =
-                                      (data['isVideo'] == true) ||
-                                          videoUrl.isNotEmpty;
-                                  final bool isInstagramReel =
-                                      videoUrl.isNotEmpty &&
-                                          videoUrl
-                                              .toLowerCase()
-                                              .contains('instagram.com');
-
-                                  final Uint8List? imageBytes =
-                                      _decodeCachedBytes(photoBase64);
-
-                                  final String postedDate =
-                                      _formatPostedDate(data['createdAt']);
-
-                                  return GestureDetector(
-                                    onTap: () {
-                                      _showParentMediaViewerModal(
-                                        title: title,
-                                        caption: caption,
-                                        photoBase64: photoBase64.isNotEmpty
-                                            ? photoBase64
-                                            : null,
-                                        videoUrl: videoUrl.isNotEmpty
-                                            ? videoUrl
-                                            : null,
-                                        postedDate: postedDate,
-                                      );
-                                    },
-                                    child: Container(
-                                      padding: const EdgeInsets.all(10),
-                                      decoration: BoxDecoration(
-                                        color: Colors.white,
-                                        borderRadius: BorderRadius.circular(14),
-                                        border: Border.all(
-                                          color: kDeepOlive.withOpacity(0.12),
-                                        ),
-                                      ),
-                                      child: Column(
-                                        crossAxisAlignment:
-                                            CrossAxisAlignment.start,
-                                        children: [
-                                          Expanded(
-                                            child: Container(
-                                              width: double.infinity,
-                                              decoration: BoxDecoration(
-                                                color: kDeepOlive
-                                                    .withOpacity(0.08),
-                                                borderRadius:
-                                                    BorderRadius.circular(10),
-                                              ),
-                                              child: ClipRRect(
-                                                borderRadius:
-                                                    BorderRadius.circular(10),
-                                                child: Stack(
-                                                  fit: StackFit.expand,
-                                                  children: [
-                                                    if (imageBytes != null)
-                                                      Image.memory(
-                                                        imageBytes,
-                                                        fit: BoxFit.cover,
-                                                        gaplessPlayback: true,
-                                                        errorBuilder: (_, __,
-                                                                ___) =>
-                                                            const Center(
-                                                          child: Icon(
-                                                            Icons.broken_image,
-                                                            color: Colors.grey,
-                                                          ),
-                                                        ),
-                                                      )
-                                                    else
-                                                      Center(
-                                                        child: Icon(
-                                                          isInstagramReel
-                                                              ? Icons.camera_alt
-                                                              : Icons
-                                                                  .play_circle_fill,
-                                                          color: isInstagramReel
-                                                              ? Colors.pink
-                                                                  .shade700
-                                                              : kTerracotta,
-                                                          size: 36,
-                                                        ),
-                                                      ),
-                                                    if (hasVideo)
-                                                      Positioned(
-                                                        top: 6,
-                                                        right: 6,
-                                                        child: Container(
-                                                          padding:
-                                                              const EdgeInsets
-                                                                  .symmetric(
-                                                            horizontal: 6,
-                                                            vertical: 2,
-                                                          ),
-                                                          decoration:
-                                                              BoxDecoration(
-                                                            color: isInstagramReel
-                                                                ? Colors.pink
-                                                                    .shade700
-                                                                : kTerracotta,
-                                                            borderRadius:
-                                                                BorderRadius
-                                                                    .circular(
-                                                                        6),
-                                                          ),
-                                                          child: Text(
-                                                            isInstagramReel
-                                                                ? 'REEL'
-                                                                : 'VIDEO',
-                                                            style: GoogleFonts
-                                                                .sourceSans3(
-                                                              fontSize: 9,
-                                                              fontWeight:
-                                                                  FontWeight
-                                                                      .bold,
-                                                              color:
-                                                                  Colors.white,
-                                                            ),
-                                                          ),
-                                                        ),
-                                                      ),
-                                                  ],
-                                                ),
-                                              ),
-                                            ),
-                                          ),
-                                          const SizedBox(height: 8),
-                                          Text(
-                                            title,
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: GoogleFonts.sourceSans3(
-                                              fontWeight: FontWeight.bold,
-                                              fontSize: 14,
-                                              color: kDeepOlive,
-                                            ),
-                                          ),
-                                          if (postedDate.isNotEmpty)
-                                            Text(
-                                              postedDate,
-                                              maxLines: 1,
-                                              style: GoogleFonts.sourceSans3(
-                                                fontSize: 11,
-                                                fontWeight: FontWeight.w600,
-                                                color: kDeepOlive
-                                                    .withOpacity(0.55),
-                                              ),
-                                            ),
-                                          Text(
-                                            caption.isNotEmpty
-                                                ? caption
-                                                : (isInstagramReel
-                                                    ? 'Instagram Reel'
-                                                    : (hasVideo
-                                                        ? 'Class Video'
-                                                        : 'Class Moment')),
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: GoogleFonts.sourceSans3(
-                                              fontSize: 12,
-                                              color:
-                                                  kDeepOlive.withOpacity(0.65),
-                                            ),
-                                          ),
-                                        ],
-                                      ),
-                                    ),
-                                  );
-                                },
                               ),
-                      ),
-                    ],
-                  ),
+                            )
+                          : GridView.builder(
+                              controller: scrollController,
+                              padding: const EdgeInsets.all(2),
+                              gridDelegate:
+                                  const SliverGridDelegateWithFixedCrossAxisCount(
+                                crossAxisCount: 3,
+                                mainAxisSpacing: 2,
+                                crossAxisSpacing: 2,
+                                childAspectRatio: 1.0,
+                              ),
+                              itemCount: docs.length,
+                              itemBuilder: (context, index) {
+                                final data =
+                                    docs[index].data() as Map<String, dynamic>;
+                                final String photoBase64 =
+                                    (data['photoBase64'] ?? '')
+                                        .toString()
+                                        .trim();
+                                final String videoUrl =
+                                    (data['videoUrl'] ?? '').toString().trim();
+
+                                final bool hasVideo =
+                                    (data['isVideo'] == true) ||
+                                        videoUrl.isNotEmpty;
+                                final bool isInstagramReel =
+                                    videoUrl.isNotEmpty &&
+                                        videoUrl
+                                            .toLowerCase()
+                                            .contains('instagram.com');
+
+                                final Uint8List? imageBytes =
+                                    _decodeCachedBytes(photoBase64);
+
+                                return GestureDetector(
+                                  onTap: () {
+                                    _showInstagramMomentsFeedModal(
+                                      docs: docs,
+                                      initialIndex: index,
+                                    );
+                                  },
+                                  child: Container(
+                                    color: kDeepOlive.withOpacity(0.08),
+                                    child: Stack(
+                                      fit: StackFit.expand,
+                                      children: [
+                                        if (imageBytes != null)
+                                          Image.memory(
+                                            imageBytes,
+                                            fit: BoxFit.cover,
+                                            gaplessPlayback: true,
+                                            errorBuilder: (_, __, ___) =>
+                                                const Center(
+                                              child: Icon(
+                                                Icons.broken_image,
+                                                color: Colors.grey,
+                                              ),
+                                            ),
+                                          )
+                                        else
+                                          Container(
+                                            color: kDeepOlive.withOpacity(0.88),
+                                            child: Center(
+                                              child: Icon(
+                                                isInstagramReel
+                                                    ? Icons.camera_alt_outlined
+                                                    : Icons
+                                                        .play_circle_fill_rounded,
+                                                color: kWarmCream,
+                                                size: 32,
+                                              ),
+                                            ),
+                                          ),
+                                        if (hasVideo)
+                                          Positioned(
+                                            top: 6,
+                                            right: 6,
+                                            child: Container(
+                                              padding: const EdgeInsets.all(3),
+                                              decoration: BoxDecoration(
+                                                color: Colors.black
+                                                    .withOpacity(0.45),
+                                                borderRadius:
+                                                    BorderRadius.circular(6),
+                                              ),
+                                              child: Icon(
+                                                isInstagramReel
+                                                    ? Icons.movie_creation_outlined
+                                                    : Icons.play_arrow_rounded,
+                                                color: Colors.white,
+                                                size: 16,
+                                              ),
+                                            ),
+                                          ),
+                                      ],
+                                    ),
+                                  ),
+                                );
+                              },
+                            ),
+                    ),
+                  ],
                 );
               },
             );
