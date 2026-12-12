@@ -128,7 +128,7 @@ class _ParentFaqScreenState extends State<ParentFaqScreen> {
         _FaqItem(
           question: 'I have a question that isn’t answered here.',
           answer:
-              'We’d love to help. Reach out to Coach Suhaib directly at +92 331 2277735 or suhaib.serai@gmail.com, and we’ll get back to you.',
+              'We’d love to help. Reach out to Coach Suhaib directly at +92 335 9999755 or suhaib.serai@gmail.com, and we’ll get back to you.',
           hasContactActions: true,
         ),
       ],
@@ -398,7 +398,7 @@ class _ParentFaqScreenState extends State<ParentFaqScreen> {
                 children: [
                   ElevatedButton.icon(
                     onPressed: () => _launchUri(
-                      Uri.parse('https://wa.me/923312277735'),
+                      Uri.parse('https://wa.me/923359999755'),
                       'Could not open WhatsApp',
                     ),
                     icon: const Icon(Icons.chat_outlined, size: 16),

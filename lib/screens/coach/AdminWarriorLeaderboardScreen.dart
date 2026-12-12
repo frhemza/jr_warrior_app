@@ -39,7 +39,7 @@ class _AdminWarriorLeaderboardScreenState
   final FirebaseFirestore _firestore = FirebaseFirestore.instance;
 
   _CoachTierStyle _tierStyleForCompletedCodes(int completedCodesCount) {
-    final int level = (1 + (completedCodesCount ~/ 4)).clamp(1, 5);
+    final int level = (1 + (completedCodesCount ~/ 5)).clamp(1, 5);
 
     switch (level) {
       case 1:

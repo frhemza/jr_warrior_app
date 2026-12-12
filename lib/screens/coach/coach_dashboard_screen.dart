@@ -40,6 +40,38 @@ class _CoachDashboardScreenState extends State<CoachDashboardScreen> {
   String _searchQuery = '';
   final TextEditingController _searchController = TextEditingController();
 
+  final Map<String, ImageProvider> _avatarCache = {};
+
+  static final TextStyle _sectionTitleStyle = GoogleFonts.sourceSans3(
+    fontSize: 18,
+    fontWeight: FontWeight.bold,
+    color: kDeepOlive,
+  );
+  static final TextStyle _cardTitleStyle = GoogleFonts.sourceSans3(
+    fontWeight: FontWeight.bold,
+    fontSize: 16,
+    height: 1.15,
+    color: kDeepOlive,
+  );
+  static final TextStyle _cardSubStyle = GoogleFonts.sourceSans3(
+    fontSize: 13,
+    height: 1.2,
+    color: kDeepOlive.withOpacity(0.7),
+  );
+  static final TextStyle _cardCodeStyle = GoogleFonts.sourceSans3(
+    fontSize: 13,
+    fontWeight: FontWeight.w600,
+    color: kTerracotta,
+  );
+  static final TextStyle _badgeStyle = GoogleFonts.sourceSans3(
+    fontSize: 11,
+    fontWeight: FontWeight.bold,
+  );
+  static final TextStyle _feeBadgeStyle = GoogleFonts.sourceSans3(
+    fontSize: 10,
+    fontWeight: FontWeight.bold,
+  );
+
   DateTime? _parseWarriorDob(dynamic raw) {
     if (raw == null) return null;
     if (raw is Timestamp) return raw.toDate();
@@ -127,9 +159,41 @@ class _CoachDashboardScreenState extends State<CoachDashboardScreen> {
     });
   }
 
+  Future<void> _cleanupExpiredHighlights() async {
+    try {
+      final cutoff = Timestamp.fromDate(
+        DateTime.now().subtract(const Duration(days: 30)),
+      );
+      final expiredSnap = await _firestore
+          .collection('highlights')
+          .where('createdAt', isLessThan: cutoff)
+          .get();
+
+      if (expiredSnap.docs.isEmpty) return;
+
+      final batch = _firestore.batch();
+      for (final doc in expiredSnap.docs) {
+        final data = doc.data();
+        final videoUrl = (data['videoUrl'] ?? '').toString().trim();
+        if (videoUrl.contains('firebasestorage.googleapis.com')) {
+          try {
+            await FirebaseStorage.instance.refFromURL(videoUrl).delete();
+          } catch (e) {
+            debugPrint('Storage video cleanup skipped for ${doc.id}: $e');
+          }
+        }
+        batch.delete(doc.reference);
+      }
+      await batch.commit();
+    } catch (e) {
+      debugPrint('Failed to clean up expired highlights: $e');
+    }
+  }
+
   @override
   void initState() {
     super.initState();
+    _cleanupExpiredHighlights();
     widget.postActionNotifier?.addListener(_onPostActionChanged);
     _codesSubscription = _firestore
         .collection('warrior_codes')
@@ -1721,6 +1785,7 @@ class _CoachDashboardScreenState extends State<CoachDashboardScreen> {
     final titleController = TextEditingController();
     final contentController = TextEditingController();
     bool isPosting = false;
+    String? validationError;
 
     showDialog(
       context: context,
@@ -1740,10 +1805,16 @@ class _CoachDashboardScreenState extends State<CoachDashboardScreen> {
               ),
               content: Column(
                 mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   TextField(
                     controller: titleController,
                     enabled: !isPosting,
+                    onChanged: (_) {
+                      if (validationError != null) {
+                        setDialogState(() => validationError = null);
+                      }
+                    },
                     decoration: const InputDecoration(
                       labelText: 'Title',
                       hintText: 'e.g., Schedule Adjustment',
@@ -1754,11 +1825,27 @@ class _CoachDashboardScreenState extends State<CoachDashboardScreen> {
                     controller: contentController,
                     enabled: !isPosting,
                     maxLines: 3,
+                    onChanged: (_) {
+                      if (validationError != null) {
+                        setDialogState(() => validationError = null);
+                      }
+                    },
                     decoration: const InputDecoration(
                       labelText: 'Content',
                       hintText: 'Announcement details...',
                     ),
                   ),
+                  if (validationError != null) ...[
+                    const SizedBox(height: 10),
+                    Text(
+                      validationError!,
+                      style: GoogleFonts.sourceSans3(
+                        color: Colors.red.shade700,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
                 ],
               ),
               actions: [
@@ -1778,34 +1865,47 @@ class _CoachDashboardScreenState extends State<CoachDashboardScreen> {
                           final title = titleController.text.trim();
                           final content = contentController.text.trim();
 
-                          if (title.isNotEmpty && content.isNotEmpty) {
-                            setDialogState(() => isPosting = true);
-                            try {
-                              final docRef = await _firestore.collection('notices').add({
-                                'title': title,
-                                'content': content,
-                                'createdAt': FieldValue.serverTimestamp(),
-                              });
+                          final missing = <String>[];
+                          if (title.isEmpty) missing.add('Title');
+                          if (content.isEmpty) missing.add('Content');
 
-                              await FcmService.sendAnnouncementNotification(
-                                title: title,
-                                body: content,
-                                announcementId: docRef.id,
+                          if (missing.isNotEmpty) {
+                            setDialogState(() {
+                              validationError =
+                                  'Please fill in the missing field(s): ${missing.join(', ')}';
+                            });
+                            return;
+                          }
+
+                          setDialogState(() {
+                            validationError = null;
+                            isPosting = true;
+                          });
+                          try {
+                            final docRef = await _firestore.collection('notices').add({
+                              'title': title,
+                              'content': content,
+                              'createdAt': FieldValue.serverTimestamp(),
+                            });
+
+                            await FcmService.sendAnnouncementNotification(
+                              title: title,
+                              body: content,
+                              announcementId: docRef.id,
+                            );
+
+                            if (dialogContext.mounted) {
+                              Navigator.pop(dialogContext);
+                            }
+                          } catch (e) {
+                            if (dialogContext.mounted) {
+                              setDialogState(() => isPosting = false);
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(
+                                  content: Text('Failed to publish: $e'),
+                                  backgroundColor: Colors.red,
+                                ),
                               );
-
-                              if (dialogContext.mounted) {
-                                Navigator.pop(dialogContext);
-                              }
-                            } catch (e) {
-                              if (dialogContext.mounted) {
-                                setDialogState(() => isPosting = false);
-                                ScaffoldMessenger.of(context).showSnackBar(
-                                  SnackBar(
-                                    content: Text('Failed to publish: $e'),
-                                    backgroundColor: Colors.red,
-                                  ),
-                                );
-                              }
                             }
                           }
                         },
@@ -1833,6 +1933,7 @@ class _CoachDashboardScreenState extends State<CoachDashboardScreen> {
     final summaryController = TextEditingController();
     final contentController = TextEditingController();
     bool isPublishing = false;
+    String? validationError;
     String? articlePhotoBase64;
     final ImagePicker picker = ImagePicker();
 
@@ -1874,6 +1975,11 @@ class _CoachDashboardScreenState extends State<CoachDashboardScreen> {
                     TextField(
                       controller: titleController,
                       enabled: !isPublishing,
+                      onChanged: (_) {
+                        if (validationError != null) {
+                          setDialogState(() => validationError = null);
+                        }
+                      },
                       decoration: const InputDecoration(
                         labelText: 'Headline',
                         hintText: 'Discipline must grown from within',
@@ -1944,10 +2050,24 @@ class _CoachDashboardScreenState extends State<CoachDashboardScreen> {
                       enabled: !isPublishing,
                       maxLines: 5,
                       decoration: const InputDecoration(
-                        labelText: 'Newspaper Body',
+                        labelText: 'Newspaper Body (Optional)',
                         hintText: 'Write the full parenting newspaper issue...',
                       ),
                     ),
+                    if (validationError != null) ...[
+                      const SizedBox(height: 10),
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: Text(
+                          validationError!,
+                          style: GoogleFonts.sourceSans3(
+                            color: Colors.red.shade700,
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ],
                   ],
                 ),
               ),
@@ -1972,11 +2092,24 @@ class _CoachDashboardScreenState extends State<CoachDashboardScreen> {
                           final summary = summaryController.text.trim();
                           final content = contentController.text.trim();
 
-                          if (title.isNotEmpty && content.isNotEmpty) {
-                            setDialogState(() => isPublishing = true);
-                            try {
-                              final wordCount = content.split(RegExp(r'\s+')).length;
-                              final readMins = (wordCount / 200).ceil().clamp(1, 30);
+                          if (title.isEmpty) {
+                            setDialogState(() {
+                              validationError = 'Please enter the missing field: Headline';
+                            });
+                            return;
+                          }
+
+                          setDialogState(() {
+                            validationError = null;
+                            isPublishing = true;
+                          });
+                          try {
+                            final wordCount = content.isEmpty
+                                ? 0
+                                : content.split(RegExp(r'\s+')).length;
+                            final readMins = content.isEmpty
+                                ? 1
+                                : (wordCount / 200).ceil().clamp(1, 30);
 
                               await _firestore.collection('articles').add({
                                 'title': title,
@@ -1999,15 +2132,14 @@ class _CoachDashboardScreenState extends State<CoachDashboardScreen> {
                                 );
                               }
                             } catch (e) {
-                              if (dialogContext.mounted) {
-                                setDialogState(() => isPublishing = false);
-                                ScaffoldMessenger.of(context).showSnackBar(
-                                  SnackBar(
-                                    content: Text('Failed to publish newspaper: $e'),
-                                    backgroundColor: Colors.red,
-                                  ),
-                                );
-                              }
+                            if (dialogContext.mounted) {
+                              setDialogState(() => isPublishing = false);
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(
+                                  content: Text('Failed to publish newspaper: $e'),
+                                  backgroundColor: Colors.red,
+                                ),
+                              );
                             }
                           }
                         },
@@ -2037,6 +2169,7 @@ class _CoachDashboardScreenState extends State<CoachDashboardScreen> {
     final summaryController = TextEditingController();
     final contentController = TextEditingController();
     bool isPublishing = false;
+    String? validationError;
     String? articlePhotoBase64;
     final ImagePicker picker = ImagePicker();
 
@@ -2087,6 +2220,11 @@ class _CoachDashboardScreenState extends State<CoachDashboardScreen> {
                     TextField(
                       controller: titleController,
                       enabled: !isPublishing,
+                      onChanged: (_) {
+                        if (validationError != null) {
+                          setDialogState(() => validationError = null);
+                        }
+                      },
                       decoration: const InputDecoration(
                         labelText: 'Article Title',
                         hintText: 'e.g., Building Patience Through Martial Arts',
@@ -2157,10 +2295,24 @@ class _CoachDashboardScreenState extends State<CoachDashboardScreen> {
                       enabled: !isPublishing,
                       maxLines: 6,
                       decoration: const InputDecoration(
-                        labelText: 'Article Body',
+                        labelText: 'Article Body (Optional)',
                         hintText: 'Write the full Parenting a warrior article...',
                       ),
                     ),
+                    if (validationError != null) ...[
+                      const SizedBox(height: 10),
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: Text(
+                          validationError!,
+                          style: GoogleFonts.sourceSans3(
+                            color: Colors.red.shade700,
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ],
                   ],
                 ),
               ),
@@ -2186,11 +2338,25 @@ class _CoachDashboardScreenState extends State<CoachDashboardScreen> {
                           final summary = summaryController.text.trim();
                           final content = contentController.text.trim();
 
-                          if (title.isNotEmpty && content.isNotEmpty) {
-                            setDialogState(() => isPublishing = true);
-                            try {
-                              final wordCount = content.split(RegExp(r'\s+')).length;
-                              final readMins = (wordCount / 200).ceil().clamp(1, 30);
+                          if (title.isEmpty) {
+                            setDialogState(() {
+                              validationError =
+                                  'Please enter the missing field: Article Title';
+                            });
+                            return;
+                          }
+
+                          setDialogState(() {
+                            validationError = null;
+                            isPublishing = true;
+                          });
+                          try {
+                            final wordCount = content.isEmpty
+                                ? 0
+                                : content.split(RegExp(r'\s+')).length;
+                            final readMins = content.isEmpty
+                                ? 1
+                                : (wordCount / 200).ceil().clamp(1, 30);
 
                               await _firestore.collection('parenting_articles').add({
                                 'title': title,
@@ -2214,15 +2380,14 @@ class _CoachDashboardScreenState extends State<CoachDashboardScreen> {
                                 );
                               }
                             } catch (e) {
-                              if (dialogContext.mounted) {
-                                setDialogState(() => isPublishing = false);
-                                ScaffoldMessenger.of(context).showSnackBar(
-                                  SnackBar(
-                                    content: Text('Failed to publish article: $e'),
-                                    backgroundColor: Colors.red,
-                                  ),
-                                );
-                              }
+                            if (dialogContext.mounted) {
+                              setDialogState(() => isPublishing = false);
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(
+                                  content: Text('Failed to publish article: $e'),
+                                  backgroundColor: Colors.red,
+                                ),
+                              );
                             }
                           }
                         },
@@ -2252,6 +2417,7 @@ class _CoachDashboardScreenState extends State<CoachDashboardScreen> {
     XFile? selectedVideoFile;
     String? selectedVideoName;
     bool isPosting = false;
+    String? validationError;
 
     final ImagePicker picker = ImagePicker();
 
@@ -2369,6 +2535,11 @@ class _CoachDashboardScreenState extends State<CoachDashboardScreen> {
                     TextField(
                       controller: titleController,
                       enabled: !isPosting,
+                      onChanged: (_) {
+                        if (validationError != null) {
+                          setDialogState(() => validationError = null);
+                        }
+                      },
                       decoration: const InputDecoration(
                         labelText: 'Highlight Title',
                         hintText: 'e.g., Sparring Drills',
@@ -2577,6 +2748,17 @@ class _CoachDashboardScreenState extends State<CoachDashboardScreen> {
                         ),
                       ),
                     ),
+                    if (validationError != null) ...[
+                      const SizedBox(height: 10),
+                      Text(
+                        validationError!,
+                        style: GoogleFonts.sourceSans3(
+                          color: Colors.red.shade700,
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
                   ],
                 ),
               ),
@@ -2602,15 +2784,17 @@ class _CoachDashboardScreenState extends State<CoachDashboardScreen> {
                           String finalVideoUrl = urlController.text.trim();
 
                           if (title.isEmpty) {
-                            ScaffoldMessenger.of(builderContext).showSnackBar(
-                              const SnackBar(
-                                content: Text('Please enter a highlight title.'),
-                              ),
-                            );
+                            setDialogState(() {
+                              validationError =
+                                  'Please enter the missing field: Highlight Title';
+                            });
                             return;
                           }
 
-                          setDialogState(() => isPosting = true);
+                          setDialogState(() {
+                            validationError = null;
+                            isPosting = true;
+                          });
                           try {
                             if (selectedVideoFile != null) {
                               finalVideoUrl =
@@ -2672,6 +2856,7 @@ class _CoachDashboardScreenState extends State<CoachDashboardScreen> {
     final descController = TextEditingController();
     final headingController = TextEditingController(text: 'Event');
     bool isPublishing = false;
+    String? validationError;
     Uint8List? selectedImageBytes;
 
     showDialog(
@@ -2801,6 +2986,11 @@ class _CoachDashboardScreenState extends State<CoachDashboardScreen> {
                     TextField(
                       controller: titleController,
                       enabled: !isPublishing,
+                      onChanged: (_) {
+                        if (validationError != null) {
+                          setDialogState(() => validationError = null);
+                        }
+                      },
                       decoration: const InputDecoration(
                         labelText: 'Event Title',
                         hintText: 'e.g., Advanced Sparring & Tech...',
@@ -2818,6 +3008,20 @@ class _CoachDashboardScreenState extends State<CoachDashboardScreen> {
                         hintText: 'Details about the session...',
                       ),
                     ),
+                    if (validationError != null) ...[
+                      const SizedBox(height: 10),
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: Text(
+                          validationError!,
+                          style: GoogleFonts.sourceSans3(
+                            color: Colors.red.shade700,
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ],
                   ],
                 ),
               ),
@@ -2840,9 +3044,18 @@ class _CoachDashboardScreenState extends State<CoachDashboardScreen> {
                           final rawHeading = headingController.text.trim();
                           final heading = rawHeading.isNotEmpty ? rawHeading : 'Event';
 
-                          if (title.isEmpty) return;
+                          if (title.isEmpty) {
+                            setDialogState(() {
+                              validationError =
+                                  'Please enter the missing field: Event Title';
+                            });
+                            return;
+                          }
 
-                          setDialogState(() => isPublishing = true);
+                          setDialogState(() {
+                            validationError = null;
+                            isPublishing = true;
+                          });
                           try {
                             final String? base64Image = selectedImageBytes != null
                                 ? base64Encode(selectedImageBytes!)
@@ -3156,6 +3369,7 @@ class _CoachDashboardScreenState extends State<CoachDashboardScreen> {
     }
 
     bool isSaving = false;
+    String? validationError;
     final ImagePicker picker = ImagePicker();
 
     showDialog(
@@ -3213,6 +3427,11 @@ class _CoachDashboardScreenState extends State<CoachDashboardScreen> {
                     TextField(
                       controller: titleController,
                       enabled: !isSaving,
+                      onChanged: (_) {
+                        if (validationError != null) {
+                          setDialogState(() => validationError = null);
+                        }
+                      },
                       decoration: const InputDecoration(
                           labelText: 'Code Title',
                           hintText: 'Code #1: Focus & Respect'),
@@ -3320,6 +3539,17 @@ class _CoachDashboardScreenState extends State<CoachDashboardScreen> {
                       decoration: const InputDecoration(
                           labelText: 'Sequence Order Number'),
                     ),
+                    if (validationError != null) ...[
+                      const SizedBox(height: 10),
+                      Text(
+                        validationError!,
+                        style: GoogleFonts.sourceSans3(
+                          color: Colors.red.shade700,
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
                   ],
                 ),
               ),
@@ -3348,8 +3578,18 @@ class _CoachDashboardScreenState extends State<CoachDashboardScreen> {
                           final order =
                               int.tryParse(orderController.text.trim()) ?? 1;
 
-                          if (title.isNotEmpty) {
-                            setDialogState(() => isSaving = true);
+                          if (title.isEmpty) {
+                            setDialogState(() {
+                              validationError =
+                                  'Please enter the missing field: Code Title';
+                            });
+                            return;
+                          }
+
+                          setDialogState(() {
+                            validationError = null;
+                            isSaving = true;
+                          });
                             try {
                               final payload = {
                                 'title': title,
@@ -3389,14 +3629,13 @@ class _CoachDashboardScreenState extends State<CoachDashboardScreen> {
                                 );
                               }
                             } catch (e) {
-                              if (dialogContext.mounted) {
-                                setDialogState(() => isSaving = false);
-                                ScaffoldMessenger.of(this.context).showSnackBar(
-                                  SnackBar(
-                                      content: Text('Failed to save code: $e'),
-                                      backgroundColor: Colors.red),
-                                );
-                              }
+                            if (dialogContext.mounted) {
+                              setDialogState(() => isSaving = false);
+                              ScaffoldMessenger.of(this.context).showSnackBar(
+                                SnackBar(
+                                    content: Text('Failed to save code: $e'),
+                                    backgroundColor: Colors.red),
+                              );
                             }
                           }
                         },
@@ -3718,41 +3957,52 @@ class _CoachDashboardScreenState extends State<CoachDashboardScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final childrenStream = FirestoreLive.query(
+      'children',
+      () => _firestore.collection('children'),
+    );
+
     return Scaffold(
       backgroundColor: kWarmCream,
       appBar: _buildAppBar(context),
-      body: CustomScrollView(
-        physics: const BouncingScrollPhysics(),
-        slivers: [
-          SliverPadding(
-            padding: const EdgeInsets.fromLTRB(16, 16, 16, 0),
-            sliver: SliverToBoxAdapter(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  _buildPendingWarriorsSection(),
-                  _buildApprovalsSection(),
-                  const SizedBox(height: 24),
-                  _buildBirthdayBannerSection(),
-                  _buildCoachPostsSection(),
-                  const SizedBox(height: 16),
-                  _buildLeaderboardManagementCard(context),
-                  const SizedBox(height: 12),
-                  _buildNeedsANudgeBanner(context),
-                  const SizedBox(height: 24),
-                  _buildUpcomingEventsSection(),
-                  const SizedBox(height: 20),
-                  _buildClassMomentsSection(),
-                  const SizedBox(height: 20),
-                  _buildArticlesBannersRow(),
-                  const SizedBox(height: 24),
-                ],
+      body: StreamBuilder<QuerySnapshot>(
+        stream: childrenStream,
+        builder: (context, childrenSnapshot) {
+          final allChildDocs =
+              childrenSnapshot.data?.docs ?? const <QueryDocumentSnapshot>[];
+
+          return CustomScrollView(
+            physics: const BouncingScrollPhysics(),
+            slivers: [
+              SliverPadding(
+                padding: const EdgeInsets.fromLTRB(16, 16, 16, 0),
+                sliver: SliverToBoxAdapter(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      _buildPendingWarriorsSection(allChildDocs),
+                      _buildApprovalsSection(),
+                      const SizedBox(height: 24),
+                      _buildBirthdayBannerSection(allChildDocs),
+                      _buildCoachPostsSection(),
+                      const SizedBox(height: 16),
+                      _buildLeaderboardManagementCard(context),
+                      const SizedBox(height: 12),
+                      _buildNeedsANudgeBanner(context, allChildDocs),
+                      const SizedBox(height: 20),
+                      _buildEventsAndMomentsBannersRow(),
+                      const SizedBox(height: 12),
+                      _buildArticlesBannersRow(),
+                      const SizedBox(height: 24),
+                    ],
+                  ),
+                ),
               ),
-            ),
-          ),
-          ..._buildWarriorRosterSlivers(),
-          const SliverPadding(padding: EdgeInsets.only(bottom: 90)),
-        ],
+              ..._buildWarriorRosterSlivers(childrenSnapshot),
+              const SliverPadding(padding: EdgeInsets.only(bottom: 90)),
+            ],
+          );
+        },
       ),
     );
   }
@@ -3822,8 +4072,727 @@ class _CoachDashboardScreenState extends State<CoachDashboardScreen> {
   }
 
 
+  Widget _buildEventsAndMomentsBannersRow() {
+    return SizedBox(
+      height: 140,
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Expanded(
+            child: StreamBuilder<QuerySnapshot>(
+              stream: FirestoreLive.query(
+                'events',
+                () => _firestore.collection('events'),
+              ),
+              builder: (context, snapshot) {
+                final int count = snapshot.data?.docs.length ?? 0;
+                return _buildArticleBannerCard(
+                  title: 'Upcoming\nEvents',
+                  subtitle: 'Workshops & guest sessions',
+                  count: count,
+                  icon: Icons.event_rounded,
+                  accentColor: kTerracotta,
+                  badgeBgColor: kTerracotta.withOpacity(0.1),
+                  onTap: _showEventsBottomSheet,
+                );
+              },
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: StreamBuilder<QuerySnapshot>(
+              stream: FirestoreLive.query(
+                'highlights.desc',
+                () => _firestore
+                    .collection('highlights')
+                    .orderBy('createdAt', descending: true),
+              ),
+              builder: (context, snapshot) {
+                final int count = snapshot.data?.docs.length ?? 0;
+                return _buildArticleBannerCard(
+                  title: 'Class\nMoments',
+                  subtitle: 'Training photos & highlights',
+                  count: count,
+                  icon: Icons.video_library_rounded,
+                  accentColor: kDeepOlive,
+                  badgeBgColor: kDeepOlive.withOpacity(0.08),
+                  onTap: _showClassMomentsBottomSheet,
+                );
+              },
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _showEventsBottomSheet() {
+    const months = [
+      'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+      'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+    ];
+
+    DateTime extractSortTime(Map<String, dynamic> data) {
+      final dynamic ts =
+          data['updatedAt'] ?? data['createdAt'] ?? data['eventDate'];
+      if (ts is Timestamp) return ts.toDate();
+      if (ts is String) {
+        return DateTime.tryParse(ts) ?? DateTime.fromMillisecondsSinceEpoch(0);
+      }
+      return DateTime.fromMillisecondsSinceEpoch(0);
+    }
+
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: kWarmCream,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (sheetCtx) {
+        return DraggableScrollableSheet(
+          initialChildSize: 0.78,
+          maxChildSize: 0.95,
+          minChildSize: 0.45,
+          expand: false,
+          builder: (context, scrollController) {
+            return Padding(
+              padding: const EdgeInsets.fromLTRB(20, 14, 20, 20),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Center(
+                    child: Container(
+                      width: 40,
+                      height: 4,
+                      margin: const EdgeInsets.only(bottom: 16),
+                      decoration: BoxDecoration(
+                        color: Colors.grey.shade400,
+                        borderRadius: BorderRadius.circular(2),
+                      ),
+                    ),
+                  ),
+                  Row(
+                    children: [
+                      CircleAvatar(
+                        radius: 20,
+                        backgroundColor: kTerracotta.withOpacity(0.12),
+                        child: const Icon(
+                          Icons.event_rounded,
+                          color: kTerracotta,
+                          size: 22,
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'Upcoming Events & Guests',
+                              style: GoogleFonts.sourceSans3(
+                                fontSize: 19,
+                                fontWeight: FontWeight.bold,
+                                color: kDeepOlive,
+                              ),
+                            ),
+                            Text(
+                              'Scheduled workshops, bootcamps & sessions',
+                              style: GoogleFonts.sourceSans3(
+                                fontSize: 13,
+                                color: kDeepOlive.withOpacity(0.68),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      ElevatedButton.icon(
+                        onPressed: () {
+                          Navigator.pop(sheetCtx);
+                          _showAddEventDialog();
+                        },
+                        icon: const Icon(Icons.add, size: 16),
+                        label: const Text('Post'),
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: kTerracotta,
+                          foregroundColor: kWarmCream,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 8,
+                          ),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const Divider(height: 24),
+                  Expanded(
+                    child: StreamBuilder<QuerySnapshot>(
+                      stream: _firestore.collection('events').snapshots(),
+                      builder: (context, snapshot) {
+                        if (snapshot.connectionState ==
+                                ConnectionState.waiting &&
+                            !snapshot.hasData) {
+                          return const Center(
+                            child: CircularProgressIndicator(
+                              color: kTerracotta,
+                            ),
+                          );
+                        }
+
+                        if (snapshot.hasError) {
+                          return Center(
+                            child: Text(
+                              'Failed to load events: ${snapshot.error}',
+                              style: GoogleFonts.sourceSans3(
+                                color: Colors.red.shade700,
+                              ),
+                            ),
+                          );
+                        }
+
+                        final docs = List<QueryDocumentSnapshot>.from(
+                          snapshot.data?.docs ?? [],
+                        );
+
+                        docs.sort((a, b) {
+                          final aData = a.data() as Map<String, dynamic>;
+                          final bData = b.data() as Map<String, dynamic>;
+                          return extractSortTime(bData)
+                              .compareTo(extractSortTime(aData));
+                        });
+
+                        if (docs.isEmpty) {
+                          return Center(
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.event_rounded,
+                                  size: 42,
+                                  color: kDeepOlive.withOpacity(0.28),
+                                ),
+                                const SizedBox(height: 10),
+                                Text(
+                                  'No upcoming events scheduled.',
+                                  style: GoogleFonts.sourceSans3(
+                                    fontSize: 15,
+                                    fontWeight: FontWeight.w600,
+                                    color: kDeepOlive.withOpacity(0.6),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          );
+                        }
+
+                        return ListView.builder(
+                          controller: scrollController,
+                          physics: const BouncingScrollPhysics(),
+                          itemCount: docs.length,
+                          itemBuilder: (context, index) {
+                            final doc = docs[index];
+                            final data = doc.data() as Map<String, dynamic>;
+                            final category = (data['category'] ?? 'EVENT')
+                                .toString()
+                                .toUpperCase();
+                            final title =
+                                (data['title'] ?? 'Upcoming Event').toString();
+                            final description =
+                                (data['description'] ?? '').toString().trim();
+
+                            String formattedDate = '';
+                            final rawDate = data['eventDate'];
+                            if (rawDate is Timestamp) {
+                              final dt = rawDate.toDate();
+                              formattedDate =
+                                  '${dt.day} ${months[dt.month - 1]} ${dt.year}';
+                            } else if (rawDate != null &&
+                                rawDate.toString().isNotEmpty) {
+                              formattedDate = rawDate.toString();
+                            }
+
+                            return Card(
+                              color: Colors.white,
+                              margin: const EdgeInsets.only(bottom: 12),
+                              elevation: 0,
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(16),
+                                side: BorderSide(
+                                  color: kDeepOlive.withOpacity(0.12),
+                                ),
+                              ),
+                              child: InkWell(
+                                borderRadius: BorderRadius.circular(16),
+                                onTap: () => _showEventPopup(data, doc.id),
+                                child: Padding(
+                                  padding: const EdgeInsets.all(14),
+                                  child: Row(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Expanded(
+                                        child: Column(
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.start,
+                                          children: [
+                                            Row(
+                                              children: [
+                                                Flexible(
+                                                  child: Text(
+                                                    category,
+                                                    maxLines: 1,
+                                                    overflow:
+                                                        TextOverflow.ellipsis,
+                                                    style:
+                                                        GoogleFonts.sourceSans3(
+                                                      fontSize: 10.5,
+                                                      fontWeight:
+                                                          FontWeight.bold,
+                                                      letterSpacing: 0.7,
+                                                      color: kTerracotta,
+                                                    ),
+                                                  ),
+                                                ),
+                                                if (formattedDate
+                                                    .isNotEmpty) ...[
+                                                  Text(
+                                                    ' • $formattedDate',
+                                                    style:
+                                                        GoogleFonts.sourceSans3(
+                                                      fontSize: 11,
+                                                      fontWeight:
+                                                          FontWeight.w600,
+                                                      color: kDeepOlive
+                                                          .withOpacity(0.55),
+                                                    ),
+                                                  ),
+                                                ],
+                                              ],
+                                            ),
+                                            const SizedBox(height: 4),
+                                            Text(
+                                              title,
+                                              maxLines: 2,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: GoogleFonts.sourceSans3(
+                                                fontSize: 16,
+                                                fontWeight: FontWeight.bold,
+                                                height: 1.2,
+                                                color: kDeepOlive,
+                                              ),
+                                            ),
+                                            if (description.isNotEmpty) ...[
+                                              const SizedBox(height: 4),
+                                              Text(
+                                                description,
+                                                maxLines: 2,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: GoogleFonts.sourceSans3(
+                                                  fontSize: 13,
+                                                  height: 1.3,
+                                                  color: kDeepOlive
+                                                      .withOpacity(0.72),
+                                                ),
+                                              ),
+                                            ],
+                                          ],
+                                        ),
+                                      ),
+                                      IconButton(
+                                        padding: EdgeInsets.zero,
+                                        constraints: const BoxConstraints(),
+                                        icon: Icon(
+                                          Icons.delete_outline_rounded,
+                                          size: 19,
+                                          color: kDeepOlive.withOpacity(0.45),
+                                        ),
+                                        onPressed: () => _confirmDeleteItem(
+                                          collection: 'events',
+                                          docId: doc.id,
+                                          title: title,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            );
+                          },
+                        );
+                      },
+                    ),
+                  ),
+                ],
+              ),
+            );
+          },
+        );
+      },
+    );
+  }
+
+  void _showClassMomentsBottomSheet() {
+    const months = [
+      'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+      'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+    ];
+
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: kWarmCream,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (sheetCtx) {
+        return DraggableScrollableSheet(
+          initialChildSize: 0.78,
+          maxChildSize: 0.95,
+          minChildSize: 0.45,
+          expand: false,
+          builder: (context, scrollController) {
+            return Padding(
+              padding: const EdgeInsets.fromLTRB(20, 14, 20, 20),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Center(
+                    child: Container(
+                      width: 40,
+                      height: 4,
+                      margin: const EdgeInsets.only(bottom: 16),
+                      decoration: BoxDecoration(
+                        color: Colors.grey.shade400,
+                        borderRadius: BorderRadius.circular(2),
+                      ),
+                    ),
+                  ),
+                  Row(
+                    children: [
+                      CircleAvatar(
+                        radius: 20,
+                        backgroundColor: kDeepOlive.withOpacity(0.12),
+                        child: const Icon(
+                          Icons.video_library_rounded,
+                          color: kDeepOlive,
+                          size: 22,
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'Class Moments & Highlights',
+                              style: GoogleFonts.sourceSans3(
+                                fontSize: 19,
+                                fontWeight: FontWeight.bold,
+                                color: kDeepOlive,
+                              ),
+                            ),
+                            Text(
+                              'Training videos & class media highlights',
+                              style: GoogleFonts.sourceSans3(
+                                fontSize: 13,
+                                color: kDeepOlive.withOpacity(0.68),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      ElevatedButton.icon(
+                        onPressed: () {
+                          Navigator.pop(sheetCtx);
+                          _showAddHighlightDialog();
+                        },
+                        icon: const Icon(Icons.add, size: 16),
+                        label: const Text('Post'),
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: kDeepOlive,
+                          foregroundColor: kWarmCream,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 8,
+                          ),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const Divider(height: 24),
+                  Expanded(
+                    child: StreamBuilder<QuerySnapshot>(
+                      stream: _firestore
+                          .collection('highlights')
+                          .orderBy('createdAt', descending: true)
+                          .snapshots(),
+                      builder: (context, snapshot) {
+                        if (snapshot.connectionState ==
+                                ConnectionState.waiting &&
+                            !snapshot.hasData) {
+                          return const Center(
+                            child: CircularProgressIndicator(
+                              color: kDeepOlive,
+                            ),
+                          );
+                        }
+
+                        if (snapshot.hasError) {
+                          return Center(
+                            child: Text(
+                              'Failed to load class moments: ${snapshot.error}',
+                              style: GoogleFonts.sourceSans3(
+                                color: Colors.red.shade700,
+                              ),
+                            ),
+                          );
+                        }
+
+                        final docs = snapshot.data?.docs ??
+                            const <QueryDocumentSnapshot>[];
+
+                        if (docs.isEmpty) {
+                          return Center(
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.video_library_rounded,
+                                  size: 42,
+                                  color: kDeepOlive.withOpacity(0.28),
+                                ),
+                                const SizedBox(height: 10),
+                                Text(
+                                  'No class moments posted yet.',
+                                  style: GoogleFonts.sourceSans3(
+                                    fontSize: 15,
+                                    fontWeight: FontWeight.w600,
+                                    color: kDeepOlive.withOpacity(0.6),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          );
+                        }
+
+                        return ListView.builder(
+                          controller: scrollController,
+                          physics: const BouncingScrollPhysics(),
+                          itemCount: docs.length,
+                          itemBuilder: (context, index) {
+                            final doc = docs[index];
+                            final data = doc.data() as Map<String, dynamic>;
+                            final title =
+                                (data['title'] ?? 'Class Highlight').toString();
+                            final caption =
+                                (data['caption'] ?? '').toString().trim();
+                            final videoUrl =
+                                (data['videoUrl'] ?? '').toString().trim();
+                            final isVideo =
+                                (data['isVideo'] == true) || videoUrl.isNotEmpty;
+                            final rawBase64 =
+                                (data['photoBase64'] ?? '').toString().trim();
+
+                            String formattedDate = '';
+                            final rawDate =
+                                data['createdAt'] ?? data['updatedAt'];
+                            if (rawDate is Timestamp) {
+                              final dt = rawDate.toDate();
+                              formattedDate =
+                                  '${dt.day} ${months[dt.month - 1]} ${dt.year}';
+                            } else if (rawDate != null &&
+                                rawDate.toString().isNotEmpty) {
+                              formattedDate = rawDate.toString();
+                            }
+
+                            Widget buildPlaceholder() {
+                              return Container(
+                                width: 78,
+                                height: 78,
+                                color: kDeepOlive.withOpacity(0.08),
+                                child: Icon(
+                                  isVideo
+                                      ? Icons.videocam_outlined
+                                      : Icons.image_outlined,
+                                  color: kDeepOlive.withOpacity(0.45),
+                                  size: 26,
+                                ),
+                              );
+                            }
+
+                            return Card(
+                              color: Colors.white,
+                              margin: const EdgeInsets.only(bottom: 12),
+                              elevation: 0,
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(16),
+                                side: BorderSide(
+                                  color: kDeepOlive.withOpacity(0.12),
+                                ),
+                              ),
+                              child: InkWell(
+                                borderRadius: BorderRadius.circular(16),
+                                onTap: () =>
+                                    _showClassMomentPopup(data, doc.id),
+                                child: Padding(
+                                  padding: const EdgeInsets.all(14),
+                                  child: Row(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      ClipRRect(
+                                        borderRadius:
+                                            BorderRadius.circular(12),
+                                        child: Stack(
+                                          alignment: Alignment.center,
+                                          children: [
+                                            rawBase64.isNotEmpty
+                                                ? CachedBase64Image(
+                                                    source: rawBase64,
+                                                    width: 78,
+                                                    height: 78,
+                                                    fit: BoxFit.cover,
+                                                    decodeWidth: 160,
+                                                    decodeHeight: 160,
+                                                    errorBuilder: (_, __, ___) =>
+                                                        buildPlaceholder(),
+                                                  )
+                                                : buildPlaceholder(),
+                                            if (isVideo)
+                                              Container(
+                                                padding:
+                                                    const EdgeInsets.all(5),
+                                                decoration: BoxDecoration(
+                                                  color: Colors.black
+                                                      .withOpacity(0.55),
+                                                  shape: BoxShape.circle,
+                                                ),
+                                                child: const Icon(
+                                                  Icons.play_arrow,
+                                                  color: Colors.white,
+                                                  size: 18,
+                                                ),
+                                              ),
+                                          ],
+                                        ),
+                                      ),
+                                      const SizedBox(width: 12),
+                                      Expanded(
+                                        child: Column(
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.start,
+                                          children: [
+                                            Row(
+                                              children: [
+                                                Flexible(
+                                                  child: Text(
+                                                    isVideo
+                                                        ? 'VIDEO HIGHLIGHT'
+                                                        : 'CLASS MOMENT',
+                                                    maxLines: 1,
+                                                    overflow:
+                                                        TextOverflow.ellipsis,
+                                                    style:
+                                                        GoogleFonts.sourceSans3(
+                                                      fontSize: 10.5,
+                                                      fontWeight:
+                                                          FontWeight.bold,
+                                                      letterSpacing: 0.7,
+                                                      color: kTerracotta,
+                                                    ),
+                                                  ),
+                                                ),
+                                                if (formattedDate
+                                                    .isNotEmpty) ...[
+                                                  Text(
+                                                    ' • $formattedDate',
+                                                    style:
+                                                        GoogleFonts.sourceSans3(
+                                                      fontSize: 11,
+                                                      fontWeight:
+                                                          FontWeight.w600,
+                                                      color: kDeepOlive
+                                                          .withOpacity(0.55),
+                                                    ),
+                                                  ),
+                                                ],
+                                              ],
+                                            ),
+                                            const SizedBox(height: 4),
+                                            Text(
+                                              title,
+                                              maxLines: 2,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: GoogleFonts.sourceSans3(
+                                                fontSize: 16,
+                                                fontWeight: FontWeight.bold,
+                                                height: 1.2,
+                                                color: kDeepOlive,
+                                              ),
+                                            ),
+                                            if (caption.isNotEmpty ||
+                                                isVideo) ...[
+                                              const SizedBox(height: 4),
+                                              Text(
+                                                caption.isNotEmpty
+                                                    ? caption
+                                                    : 'Video highlight',
+                                                maxLines: 2,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: GoogleFonts.sourceSans3(
+                                                  fontSize: 13,
+                                                  height: 1.3,
+                                                  color: kDeepOlive
+                                                      .withOpacity(0.72),
+                                                ),
+                                              ),
+                                            ],
+                                          ],
+                                        ),
+                                      ),
+                                      IconButton(
+                                        padding: EdgeInsets.zero,
+                                        constraints: const BoxConstraints(),
+                                        icon: Icon(
+                                          Icons.delete_outline_rounded,
+                                          size: 19,
+                                          color: kDeepOlive.withOpacity(0.45),
+                                        ),
+                                        onPressed: () => _confirmDeleteItem(
+                                          collection: 'highlights',
+                                          docId: doc.id,
+                                          title: title,
+                                          videoUrl: videoUrl,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            );
+                          },
+                        );
+                      },
+                    ),
+                  ),
+                ],
+              ),
+            );
+          },
+        );
+      },
+    );
+  }
+
   Widget _buildArticlesBannersRow() {
-    return IntrinsicHeight(
+    return SizedBox(
+      height: 140,
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -4519,16 +5488,14 @@ class _CoachDashboardScreenState extends State<CoachDashboardScreen> {
     );
   }
 
-  List<Widget> _buildWarriorRosterSlivers() {
+  List<Widget> _buildWarriorRosterSlivers(
+    AsyncSnapshot<QuerySnapshot> snapshot,
+  ) {
     return [
       SliverPadding(
         padding: const EdgeInsets.symmetric(horizontal: 16),
-        sliver: StreamBuilder<QuerySnapshot>(
-          stream: FirestoreLive.query(
-            'children',
-            () => _firestore.collection('children'),
-          ),
-          builder: (context, snapshot) {
+        sliver: Builder(
+          builder: (context) {
             if (snapshot.hasError) {
               return SliverToBoxAdapter(
                 child: Padding(
@@ -4730,7 +5697,8 @@ class _CoachDashboardScreenState extends State<CoachDashboardScreen> {
                   ),
                 ),
                 if (filteredDocs.isNotEmpty)
-                  SliverList.builder(
+                  SliverFixedExtentList.builder(
+                    itemExtent: 116.0,
                     itemCount: filteredDocs.length,
                     itemBuilder: (context, index) {
                       final doc = filteredDocs[index];
@@ -4772,17 +5740,23 @@ class _CoachDashboardScreenState extends State<CoachDashboardScreen> {
                       final rawPhotoData = data['photoBase64'] ??
                           data['photoUrl'] ??
                           data['pfpUrl'];
+                      final String photoStr =
+                          rawPhotoData?.toString().trim() ?? '';
                       ImageProvider? imageProvider;
-                      if (rawPhotoData != null &&
-                          rawPhotoData.toString().trim().isNotEmpty) {
-                        final baseProvider = Base64ImageCache.provider(
-                            rawPhotoData.toString());
-                        if (baseProvider != null) {
-                          imageProvider = ResizeImage(
-                            baseProvider,
-                            width: 96,
-                            height: 96,
-                          );
+                      if (photoStr.isNotEmpty) {
+                        final cacheKey = '${doc.id}_${photoStr.hashCode}';
+                        imageProvider = _avatarCache[cacheKey];
+                        if (imageProvider == null) {
+                          final baseProvider =
+                              Base64ImageCache.provider(photoStr);
+                          if (baseProvider != null) {
+                            imageProvider = ResizeImage(
+                              baseProvider,
+                              width: 96,
+                              height: 96,
+                            );
+                            _avatarCache[cacheKey] = imageProvider;
+                          }
                         }
                       }
                       final bool hasValidImage = imageProvider != null;
@@ -4867,15 +5841,8 @@ class _CoachDashboardScreenState extends State<CoachDashboardScreen> {
                                                           child: Text(
                                                             warriorName
                                                                 .toString(),
-                                                            style: GoogleFonts
-                                                                .sourceSans3(
-                                                              fontWeight:
-                                                                  FontWeight
-                                                                      .bold,
-                                                              fontSize: 16,
-                                                              height: 1.15,
-                                                              color: kDeepOlive,
-                                                            ),
+                                                            style:
+                                                                _cardTitleStyle,
                                                             overflow:
                                                                 TextOverflow
                                                                     .ellipsis,
@@ -4909,12 +5876,8 @@ class _CoachDashboardScreenState extends State<CoachDashboardScreen> {
                                                             ),
                                                             child: Text(
                                                               '🎂 🎉',
-                                                              style: GoogleFonts
-                                                                  .sourceSans3(
-                                                                fontSize: 11,
-                                                                fontWeight:
-                                                                    FontWeight
-                                                                        .bold,
+                                                              style: _badgeStyle
+                                                                  .copyWith(
                                                                 color: const Color(
                                                                     0xFF9D174D),
                                                               ),
@@ -4929,13 +5892,7 @@ class _CoachDashboardScreenState extends State<CoachDashboardScreen> {
                                                       maxLines: 1,
                                                       overflow:
                                                           TextOverflow.ellipsis,
-                                                      style: GoogleFonts
-                                                          .sourceSans3(
-                                                        fontSize: 13,
-                                                        height: 1.2,
-                                                        color: kDeepOlive
-                                                            .withOpacity(0.7),
-                                                      ),
+                                                      style: _cardSubStyle,
                                                     ),
                                                     const SizedBox(height: 1),
                                                     Text(
@@ -4943,13 +5900,7 @@ class _CoachDashboardScreenState extends State<CoachDashboardScreen> {
                                                       maxLines: 1,
                                                       overflow:
                                                           TextOverflow.ellipsis,
-                                                      style: GoogleFonts
-                                                          .sourceSans3(
-                                                        fontSize: 13,
-                                                        height: 1.2,
-                                                        color: kDeepOlive
-                                                            .withOpacity(0.7),
-                                                      ),
+                                                      style: _cardSubStyle,
                                                     ),
                                                     const SizedBox(height: 4),
                                                     Padding(
@@ -4987,11 +5938,8 @@ class _CoachDashboardScreenState extends State<CoachDashboardScreen> {
                                                     ),
                                                     child: Text(
                                                       'Level $level',
-                                                      style: GoogleFonts
-                                                          .sourceSans3(
-                                                        fontSize: 11,
-                                                        fontWeight:
-                                                            FontWeight.bold,
+                                                      style:
+                                                          _badgeStyle.copyWith(
                                                         color: level > 1
                                                             ? Colors.white
                                                             : kDeepOlive,
@@ -5019,11 +5967,8 @@ class _CoachDashboardScreenState extends State<CoachDashboardScreen> {
                                                       isPaid
                                                           ? 'Fee: PAID'
                                                           : 'Fee: DUE',
-                                                      style: GoogleFonts
-                                                          .sourceSans3(
-                                                        fontSize: 10,
-                                                        fontWeight:
-                                                            FontWeight.bold,
+                                                      style: _feeBadgeStyle
+                                                          .copyWith(
                                                         color: isPaid
                                                             ? Colors
                                                                 .green.shade800
@@ -5130,27 +6075,17 @@ class _CoachDashboardScreenState extends State<CoachDashboardScreen> {
       'Current: $displayTitle',
       maxLines: 1,
       overflow: TextOverflow.ellipsis,
-      style: GoogleFonts.sourceSans3(
-        fontSize: 13,
-        fontWeight: FontWeight.w600,
-        color: kTerracotta,
-      ),
+      style: _cardCodeStyle,
     );
   }
 
-  Widget _buildBirthdayBannerSection() {
-    return StreamBuilder<QuerySnapshot>(
-      stream: FirestoreLive.query(
-        'children',
-        () => _firestore.collection('children'),
-      ),
-      builder: (context, snapshot) {
-        if (!snapshot.hasData || snapshot.data!.docs.isEmpty) {
-          return const SizedBox.shrink();
-        }
+  Widget _buildBirthdayBannerSection(List<QueryDocumentSnapshot> allDocs) {
+    if (allDocs.isEmpty) {
+      return const SizedBox.shrink();
+    }
 
-        final now = DateTime.now();
-        final birthdayDocs = snapshot.data!.docs.where((doc) {
+    final now = DateTime.now();
+    final birthdayDocs = allDocs.where((doc) {
           final data = doc.data() as Map<String, dynamic>;
           final status = data['status'] ?? 'in_progress';
           if (status == 'pending_coach_approval') return false;
@@ -5266,8 +6201,6 @@ class _CoachDashboardScreenState extends State<CoachDashboardScreen> {
             }).toList(),
           ),
         );
-      },
-    );
   }
 
   Widget _buildLeaderboardManagementCard(BuildContext context) {
@@ -5315,19 +6248,16 @@ class _CoachDashboardScreenState extends State<CoachDashboardScreen> {
     );
   }
 
-  Widget _buildNeedsANudgeBanner(BuildContext context) {
-    return StreamBuilder<QuerySnapshot>(
-      stream: FirestoreLive.query(
-        'children',
-        () => _firestore.collection('children'),
-      ),
-      builder: (context, childrenSnapshot) {
-        String subtitleText =
-            'See which warriors are currently stuck on each code.';
+  Widget _buildNeedsANudgeBanner(
+    BuildContext context,
+    List<QueryDocumentSnapshot> allDocs,
+  ) {
+    String subtitleText =
+        'See which warriors are currently stuck on each code.';
 
-        if (childrenSnapshot.hasData && _codeTitlesById.isNotEmpty) {
-          final Map<String, int> codeStuckCounts = {};
-          for (final childDoc in childrenSnapshot.data!.docs) {
+    if (allDocs.isNotEmpty && _codeTitlesById.isNotEmpty) {
+      final Map<String, int> codeStuckCounts = {};
+      for (final childDoc in allDocs) {
             final data = childDoc.data() as Map<String, dynamic>;
             final status = data['status'] ?? 'in_progress';
             if (status == 'pending_coach_approval') continue;
@@ -5399,8 +6329,6 @@ class _CoachDashboardScreenState extends State<CoachDashboardScreen> {
             onTap: _showNeedsANudgePopup,
           ),
         );
-      },
-    );
   }
 
   Widget _buildCoachPostsSection() {
@@ -5570,11 +6498,8 @@ class _CoachDashboardScreenState extends State<CoachDashboardScreen> {
 
             final pendingDocs = snapshot.data!.docs;
 
-            return ListView.builder(
-              shrinkWrap: true,
-              physics: const NeverScrollableScrollPhysics(),
-              itemCount: pendingDocs.length,
-              itemBuilder: (context, index) {
+            return Column(
+              children: List.generate(pendingDocs.length, (index) {
                 final doc = pendingDocs[index];
                 final data = doc.data() as Map<String, dynamic>;
                 final approvalId = doc.id;
@@ -5738,7 +6663,7 @@ class _CoachDashboardScreenState extends State<CoachDashboardScreen> {
                     ),
                   ),
                 );
-              },
+              }),
             );
           },
         ),
@@ -5746,20 +6671,15 @@ class _CoachDashboardScreenState extends State<CoachDashboardScreen> {
     );
   }
 
-  Widget _buildPendingWarriorsSection() {
-    return StreamBuilder<QuerySnapshot>(
-      stream: FirestoreLive.query(
-        'children.pending_coach_approval',
-        () => _firestore
-            .collection('children')
-            .where('status', isEqualTo: 'pending_coach_approval'),
-      ),
-      builder: (context, snapshot) {
-        if (!snapshot.hasData || snapshot.data!.docs.isEmpty) {
-          return const SizedBox.shrink();
-        }
+  Widget _buildPendingWarriorsSection(List<QueryDocumentSnapshot> allDocs) {
+    final pendingDocs = allDocs.where((doc) {
+      final data = doc.data() as Map<String, dynamic>;
+      return (data['status'] ?? 'in_progress') == 'pending_coach_approval';
+    }).toList();
 
-        final pendingDocs = snapshot.data!.docs;
+    if (pendingDocs.isEmpty) {
+      return const SizedBox.shrink();
+    }
 
         return Column(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -5773,11 +6693,7 @@ class _CoachDashboardScreenState extends State<CoachDashboardScreen> {
               ),
             ),
             const SizedBox(height: 8),
-            ListView.builder(
-              shrinkWrap: true,
-              physics: const NeverScrollableScrollPhysics(),
-              itemCount: pendingDocs.length,
-              itemBuilder: (context, index) {
+            ...List.generate(pendingDocs.length, (index) {
                 final doc = pendingDocs[index];
                 final data = doc.data() as Map<String, dynamic>;
                 final childName = data['name'] ?? 'Warrior';
@@ -5856,13 +6772,10 @@ class _CoachDashboardScreenState extends State<CoachDashboardScreen> {
                     ),
                   ),
                 );
-              },
-            ),
+              }),
             const SizedBox(height: 20),
           ],
         );
-      },
-    );
   }
 
 
@@ -5948,474 +6861,7 @@ class _CoachDashboardScreenState extends State<CoachDashboardScreen> {
   }
 
 
-  Widget _buildUpcomingEventsSection() {
-    const months = [
-      'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
-      'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
-    ];
-
-    DateTime extractSortTime(Map<String, dynamic> data) {
-      final dynamic ts =
-          data['updatedAt'] ?? data['createdAt'] ?? data['eventDate'];
-      if (ts is Timestamp) return ts.toDate();
-      if (ts is String) {
-        return DateTime.tryParse(ts) ?? DateTime.fromMillisecondsSinceEpoch(0);
-      }
-      return DateTime.fromMillisecondsSinceEpoch(0);
-    }
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text(
-          'Upcoming Events & Guests',
-          style: GoogleFonts.sourceSans3(
-            fontSize: 18,
-            fontWeight: FontWeight.bold,
-            color: kDeepOlive,
-          ),
-        ),
-        const SizedBox(height: 12),
-        StreamBuilder<QuerySnapshot>(
-          stream: FirestoreLive.query(
-            'events',
-            () => _firestore.collection('events'),
-          ),
-          builder: (context, snapshot) {
-            if (snapshot.connectionState == ConnectionState.waiting) {
-              return const SizedBox(
-                height: 92,
-                child: Center(
-                  child: CircularProgressIndicator(
-                    color: kTerracotta,
-                    strokeWidth: 2,
-                  ),
-                ),
-              );
-            }
-
-            if (snapshot.hasError) {
-              return Container(
-                width: double.infinity,
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 16,
-                  vertical: 18,
-                ),
-                decoration: BoxDecoration(
-                  color: Colors.white,
-                  borderRadius: BorderRadius.circular(16),
-                  border: Border.all(color: Colors.red.withOpacity(0.25)),
-                ),
-                child: Text(
-                  'Failed to load events: ${snapshot.error}',
-                  style: GoogleFonts.sourceSans3(
-                    color: Colors.red,
-                    fontSize: 13.5,
-                  ),
-                ),
-              );
-            }
-
-            final docs = List<QueryDocumentSnapshot>.from(
-              snapshot.data?.docs ?? [],
-            );
-
-            docs.sort((a, b) {
-              final aData = a.data() as Map<String, dynamic>;
-              final bData = b.data() as Map<String, dynamic>;
-              return extractSortTime(bData).compareTo(extractSortTime(aData));
-            });
-
-            if (docs.isEmpty) {
-              return Container(
-                width: double.infinity,
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 16,
-                  vertical: 18,
-                ),
-                decoration: BoxDecoration(
-                  color: Colors.white,
-                  borderRadius: BorderRadius.circular(16),
-                  border: Border.all(color: kDeepOlive.withOpacity(0.12)),
-                ),
-                child: Text(
-                  'No upcoming events scheduled.',
-                  style: GoogleFonts.sourceSans3(
-                    color: kDeepOlive.withOpacity(0.6),
-                    fontSize: 13.5,
-                  ),
-                ),
-              );
-            }
-
-            final int rowCount = docs.length == 1 ? 1 : 2;
-            final double gridHeight = rowCount == 1 ? 96 : 202;
-
-            return SizedBox(
-              height: gridHeight,
-              child: GridView.builder(
-                scrollDirection: Axis.horizontal,
-                physics: const BouncingScrollPhysics(),
-                itemCount: docs.length,
-                gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                  crossAxisCount: rowCount,
-                  mainAxisSpacing: 12,
-                  crossAxisSpacing: 10,
-                  mainAxisExtent: 270,
-                ),
-                itemBuilder: (context, index) {
-                  final doc = docs[index];
-                  final data = doc.data() as Map<String, dynamic>;
-                  final category = (data['category'] ?? 'EVENT')
-                      .toString()
-                      .toUpperCase();
-                  final title = (data['title'] ?? 'Upcoming Event').toString();
-                  final description = (data['description'] ?? '').toString();
-
-                  String formattedDate = '';
-                  final rawDate = data['eventDate'];
-                  if (rawDate is Timestamp) {
-                    final dt = rawDate.toDate();
-                    formattedDate =
-                        '${dt.day} ${months[dt.month - 1]} ${dt.year}';
-                  } else if (rawDate != null && rawDate.toString().isNotEmpty) {
-                    formattedDate = rawDate.toString();
-                  }
-
-                  return GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onTap: () => _showEventPopup(data, doc.id),
-                    child: Container(
-                      padding: const EdgeInsets.all(12),
-                      decoration: BoxDecoration(
-                        color: Colors.white,
-                        borderRadius: BorderRadius.circular(16),
-                        border: Border.all(color: kDeepOlive.withOpacity(0.12)),
-                      ),
-                      child: Row(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              children: [
-                                Row(
-                                  children: [
-                                    Text(
-                                      category,
-                                      style: GoogleFonts.sourceSans3(
-                                        fontSize: 10,
-                                        fontWeight: FontWeight.bold,
-                                        letterSpacing: 0.8,
-                                        color: kTerracotta,
-                                      ),
-                                    ),
-                                    if (formattedDate.isNotEmpty)
-                                      Flexible(
-                                        child: Text(
-                                          ' • $formattedDate',
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: GoogleFonts.sourceSans3(
-                                            fontSize: 11,
-                                            fontWeight: FontWeight.w600,
-                                            color: kDeepOlive.withOpacity(0.55),
-                                          ),
-                                        ),
-                                      ),
-                                  ],
-                                ),
-                                const SizedBox(height: 4),
-                                Text(
-                                  title,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: GoogleFonts.sourceSans3(
-                                    fontSize: 14.5,
-                                    fontWeight: FontWeight.bold,
-                                    color: kDeepOlive,
-                                  ),
-                                ),
-                                if (description.isNotEmpty) ...[
-                                  const SizedBox(height: 3),
-                                  Text(
-                                    description,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: GoogleFonts.sourceSans3(
-                                      fontSize: 12,
-                                      color: kDeepOlive.withOpacity(0.65),
-                                    ),
-                                  ),
-                                ],
-                              ],
-                            ),
-                          ),
-                          const SizedBox(width: 6),
-                          IconButton(
-                            padding: EdgeInsets.zero,
-                            constraints: const BoxConstraints(),
-                            icon: Icon(
-                              Icons.delete_outline_rounded,
-                              size: 18,
-                              color: kDeepOlive.withOpacity(0.45),
-                            ),
-                            onPressed: () => _confirmDeleteItem(
-                              collection: 'events',
-                              docId: doc.id,
-                              title: title,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  );
-                },
-              ),
-            );
-          },
-        ),
-      ],
-    );
-  }
-
-  Widget _buildClassMomentsSection() {
-    const months = [
-      'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
-      'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
-    ];
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text(
-          'Class Moments & Highlights',
-          style: GoogleFonts.sourceSans3(
-            fontSize: 18,
-            fontWeight: FontWeight.bold,
-            color: kDeepOlive,
-          ),
-        ),
-        const SizedBox(height: 12),
-        StreamBuilder<QuerySnapshot>(
-          stream: FirestoreLive.query(
-            'highlights.desc',
-            () => _firestore
-                .collection('highlights')
-                .orderBy('createdAt', descending: true),
-          ),
-          builder: (context, snapshot) {
-            if (snapshot.connectionState == ConnectionState.waiting &&
-                !snapshot.hasData) {
-              return const SizedBox(
-                height: 100,
-                child: Center(
-                  child: CircularProgressIndicator(
-                    color: kTerracotta,
-                    strokeWidth: 2,
-                  ),
-                ),
-              );
-            }
-
-            final docs = snapshot.data?.docs ?? const <QueryDocumentSnapshot>[];
-            if (docs.isEmpty) {
-              return Container(
-                width: double.infinity,
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 16, vertical: 18),
-                decoration: BoxDecoration(
-                  color: Colors.white,
-                  borderRadius: BorderRadius.circular(16),
-                  border: Border.all(color: kDeepOlive.withOpacity(0.12)),
-                ),
-                child: Text(
-                  'No class moments posted yet.',
-                  style: GoogleFonts.sourceSans3(
-                    color: kDeepOlive.withOpacity(0.6),
-                    fontSize: 13.5,
-                  ),
-                ),
-              );
-            }
-
-            final int rowCount = docs.length == 1 ? 1 : 2;
-            final double gridHeight = rowCount == 1 ? 104 : 218;
-
-            return SizedBox(
-              height: gridHeight,
-              child: GridView.builder(
-                scrollDirection: Axis.horizontal,
-                physics: const BouncingScrollPhysics(),
-                itemCount: docs.length,
-                gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                  crossAxisCount: rowCount,
-                  mainAxisSpacing: 12,
-                  crossAxisSpacing: 10,
-                  mainAxisExtent: 285,
-                ),
-                itemBuilder: (context, index) {
-                  final doc = docs[index];
-                  final data = doc.data() as Map<String, dynamic>;
-                  final title = (data['title'] ?? 'Class Highlight').toString();
-                  final caption = (data['caption'] ?? '').toString().trim();
-                  final isVideo = data['isVideo'] == true;
-                  final rawBase64 =
-                      (data['photoBase64'] ?? '').toString().trim();
-
-                  String formattedDate = '';
-                  final rawDate = data['createdAt'] ?? data['updatedAt'];
-                  if (rawDate is Timestamp) {
-                    final dt = rawDate.toDate();
-                    formattedDate =
-                        '${dt.day} ${months[dt.month - 1]} ${dt.year}';
-                  } else if (rawDate != null && rawDate.toString().isNotEmpty) {
-                    formattedDate = rawDate.toString();
-                  }
-
-                  Widget buildPlaceholder() {
-                    return Container(
-                      width: 76,
-                      height: double.infinity,
-                      color: kDeepOlive.withOpacity(0.08),
-                      child: Icon(
-                        isVideo
-                            ? Icons.videocam_outlined
-                            : Icons.image_outlined,
-                        color: kDeepOlive.withOpacity(0.45),
-                        size: 26,
-                      ),
-                    );
-                  }
-
-                  return RepaintBoundary(
-                    key: ValueKey(doc.id),
-                    child: GestureDetector(
-                      behavior: HitTestBehavior.opaque,
-                      onTap: () => _showClassMomentPopup(data, doc.id),
-                      child: Container(
-                        padding: const EdgeInsets.all(10),
-                        decoration: BoxDecoration(
-                          color: Colors.white,
-                          borderRadius: BorderRadius.circular(16),
-                          border:
-                              Border.all(color: kDeepOlive.withOpacity(0.12)),
-                        ),
-                        child: Row(
-                          children: [
-                            ClipRRect(
-                              borderRadius: BorderRadius.circular(12),
-                              child: Stack(
-                                alignment: Alignment.center,
-                                children: [
-                                  rawBase64.isNotEmpty
-                                      ? CachedBase64Image(
-                                          source: rawBase64,
-                                          width: 76,
-                                          height: double.infinity,
-                                          fit: BoxFit.cover,
-                                          decodeWidth: 152,
-                                          errorBuilder: (_, __, ___) =>
-                                              buildPlaceholder(),
-                                        )
-                                      : buildPlaceholder(),
-                                  if (isVideo)
-                                    Container(
-                                      padding: const EdgeInsets.all(5),
-                                      decoration: BoxDecoration(
-                                        color: Colors.black.withOpacity(0.55),
-                                        shape: BoxShape.circle,
-                                      ),
-                                      child: const Icon(
-                                        Icons.play_arrow,
-                                        color: Colors.white,
-                                        size: 18,
-                                      ),
-                                    ),
-                                ],
-                              ),
-                            ),
-                            const SizedBox(width: 10),
-                            Expanded(
-                              child: Column(
-                                mainAxisAlignment: MainAxisAlignment.center,
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Row(
-                                    children: [
-                                      Flexible(
-                                        child: Text(
-                                          title,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: GoogleFonts.sourceSans3(
-                                            fontWeight: FontWeight.bold,
-                                            fontSize: 14.5,
-                                            color: kDeepOlive,
-                                          ),
-                                        ),
-                                      ),
-                                      if (formattedDate.isNotEmpty) ...[
-                                        const SizedBox(width: 5),
-                                        Text(
-                                          '• $formattedDate',
-                                          maxLines: 1,
-                                          style: GoogleFonts.sourceSans3(
-                                            fontSize: 11,
-                                            fontWeight: FontWeight.w600,
-                                            color: kDeepOlive.withOpacity(0.55),
-                                          ),
-                                        ),
-                                      ],
-                                    ],
-                                  ),
-                                  if (caption.isNotEmpty || isVideo) ...[
-                                    const SizedBox(height: 3),
-                                    Text(
-                                      caption.isNotEmpty
-                                          ? caption
-                                          : 'Video highlight',
-                                      maxLines: 2,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: GoogleFonts.sourceSans3(
-                                        fontSize: 12,
-                                        height: 1.25,
-                                        color: kDeepOlive.withOpacity(0.65),
-                                      ),
-                                    ),
-                                  ],
-                                ],
-                              ),
-                            ),
-                            const SizedBox(width: 4),
-                            IconButton(
-                              padding: EdgeInsets.zero,
-                              constraints: const BoxConstraints(),
-                              icon: Icon(
-                                Icons.delete_outline_rounded,
-                                size: 18,
-                                color: kDeepOlive.withOpacity(0.45),
-                              ),
-                              onPressed: () => _confirmDeleteItem(
-                                collection: 'highlights',
-                                docId: doc.id,
-                                title: title,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  );
-                },
-              ),
-            );
-          },
-        ),
-      ],
-    );
-  }
+  
 
   void _showEventPopup(Map<String, dynamic> data, String docId) {
     const months = [
@@ -6774,17 +7220,7 @@ class _CoachDashboardScreenState extends State<CoachDashboardScreen> {
       postedDate = '${dt.day} ${months[dt.month - 1]} ${dt.year}';
     }
 
-    Uint8List? imageBytes;
-    if (rawBase64.isNotEmpty) {
-      try {
-        final cleaned = rawBase64.contains(',')
-            ? rawBase64.split(',').last
-            : rawBase64;
-        imageBytes = base64Decode(cleaned);
-      } catch (_) {
-        imageBytes = null;
-      }
-    }
+    final bool hasImage = rawBase64.isNotEmpty;
 
     Future<void> openVideo() async {
       if (videoUrl.isEmpty) return;
@@ -6800,58 +7236,31 @@ class _CoachDashboardScreenState extends State<CoachDashboardScreen> {
         backgroundColor: kWarmCream,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
         contentPadding: const EdgeInsets.fromLTRB(18, 18, 18, 10),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              if (imageBytes != null)
-                GestureDetector(
-                  onTap: () {
-                    showDialog(
-                      context: context,
-                      builder: (zoomCtx) => Dialog(
-                        backgroundColor: Colors.black,
-                        insetPadding: EdgeInsets.zero,
-                        child: Stack(
-                          children: [
-                            Center(
-                              child: InteractiveViewer(
-                                child: CachedBase64Image(
-                                  bytes: imageBytes,
-                                  fit: BoxFit.contain,
-                                  decodeWidth: 1080,
-                                ),
-                              ),
-                            ),
-                            Positioned(
-                              top: 40,
-                              right: 16,
-                              child: IconButton(
-                                icon: const Icon(
-                                  Icons.close,
-                                  color: Colors.white,
-                                  size: 28,
-                                ),
-                                onPressed: () => Navigator.pop(zoomCtx),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    );
-                  },
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(14),
-                    child: Stack(
-                      alignment: Alignment.center,
-                      children: [
-                        CachedBase64Image(
-                          bytes: imageBytes,
-                          width: double.infinity,
-                          fit: BoxFit.fitWidth,
-                          decodeWidth: 720,
-                        ),
+        content: SizedBox(
+          width: double.maxFinite,
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (hasImage)
+                  GestureDetector(
+                    onTap: () => _showFullScreenImage(
+                      context,
+                      rawBase64,
+                      'moment_$docId',
+                    ),
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(14),
+                      child: Stack(
+                        alignment: Alignment.center,
+                        children: [
+                          CachedBase64Image(
+                            source: rawBase64,
+                            width: double.infinity,
+                            fit: BoxFit.fitWidth,
+                            decodeWidth: 720,
+                          ),
                         if (isVideo)
                           Container(
                             padding: const EdgeInsets.all(12),
@@ -6899,9 +7308,9 @@ class _CoachDashboardScreenState extends State<CoachDashboardScreen> {
                         ),
                       ],
                     ),
-                  ),
-                )
-              else if (isVideo)
+                    ),
+                  )
+                else if (isVideo)
                 InkWell(
                   onTap: videoUrl.isNotEmpty ? openVideo : null,
                   borderRadius: BorderRadius.circular(14),
@@ -7012,7 +7421,8 @@ class _CoachDashboardScreenState extends State<CoachDashboardScreen> {
                   ),
                 ],
               ],
-            ],
+              ],
+            ),
           ),
         ),
         actions: [

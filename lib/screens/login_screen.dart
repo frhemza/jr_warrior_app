@@ -123,7 +123,7 @@ class _LoginScreenState extends State<LoginScreen> {
   }
 
   Future<void> _requestInviteOnWhatsApp() async {
-    const phoneNumber = "923312277735";
+    const phoneNumber = "923359999755";
     final message = Uri.encodeComponent(
       "Assalam-o-Alaikum Sir Suhaib, I am a parent at Jr. Warrior and would like to request an invite link to create my account on the app.",
     );
@@ -388,7 +388,7 @@ class _LoginScreenState extends State<LoginScreen> {
                         keyboardType: TextInputType.phone,
                         autofillHints: const [AutofillHints.telephoneNumber],
                         decoration: InputDecoration(
-                          labelText: 'Phone Number (e.g. 03001234567)',
+                          labelText: 'Phone Number (e.g. 03359999755)',
                           prefixIcon: Icon(Icons.phone_outlined, color: colors.primary),
                         ),
                         validator: (value) {

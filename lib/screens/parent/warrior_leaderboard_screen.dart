@@ -39,7 +39,7 @@ class WarriorLeaderboardScreen extends StatelessWidget {
   const WarriorLeaderboardScreen({super.key});
 
   _WarriorTierStyle _tierStyleForCompletedCodes(int completedCodesCount) {
-    final int level = (1 + (completedCodesCount ~/ 4)).clamp(1, 5);
+    final int level = (1 + (completedCodesCount ~/ 5)).clamp(1, 5);
 
     switch (level) {
       case 1:
@@ -290,29 +290,37 @@ class WarriorLeaderboardScreen extends StatelessWidget {
             );
           }
 
-          final docs = snapshot.data!.docs;
+          final docs = snapshot.data!.docs.where((doc) {
+            final data = doc.data() as Map<String, dynamic>;
+            return (data['status'] ?? 'in_progress') != 'pending_coach_approval';
+          }).toList();
 
           final warriorsData = docs.map((doc) {
             final data = doc.data() as Map<String, dynamic>;
             final child = Child.fromMap(doc.id, data);
-            final int leaderboardRank = data['leaderboardRank'] ?? 999;
-            final List rawTrophies = data['trophiesEarned'] ?? [];
+            final List<dynamic> trophies =
+                List<dynamic>.from(data['trophiesEarned'] ?? []);
+            final Set<String> uniqueCodes =
+                (data['codesCompleted'] as List? ?? [])
+                    .map((e) => e.toString().trim())
+                    .where((id) => id.isNotEmpty)
+                    .toSet();
 
-            final List customTrophies = rawTrophies
-                .where((t) => !child.codesCompleted.contains(t))
-                .toList();
-
-            final int totalTrophies = customTrophies.length;
-            final int codesCount = child.codesCompleted.length;
-            final String parentId = data['parentId'] ?? '';
-            final int level = (1 + (codesCount ~/ 4)).clamp(1, 5);
+            final int totalTrophies = trophies.length;
+            final int codesCount = uniqueCodes.length;
+            final String parentId = (data['parentId'] ??
+                    data['parent_id'] ??
+                    data['parentUid'] ??
+                    '')
+                .toString()
+                .trim();
+            final tier = _tierStyleForCompletedCodes(codesCount);
 
             return {
               'child': child,
-              'leaderboardRank': leaderboardRank,
               'totalTrophies': totalTrophies,
               'codesCount': codesCount,
-              'level': level,
+              'level': tier.level,
               'parentId': parentId,
             };
           }).toList();
@@ -325,12 +333,7 @@ class WarriorLeaderboardScreen extends StatelessWidget {
             }
             final int codesA = a['codesCount'] as int;
             final int codesB = b['codesCount'] as int;
-            if (codesA != codesB) {
-              return codesB.compareTo(codesA);
-            }
-            final int rankA = a['leaderboardRank'] as int;
-            final int rankB = b['leaderboardRank'] as int;
-            return rankA.compareTo(rankB);
+            return codesB.compareTo(codesA);
           });
 
           return ListView.separated(

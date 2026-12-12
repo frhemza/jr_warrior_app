@@ -46,4 +46,4 @@ app.*.map.json
 
 # Widget Preview related
 .widget_preview/
-lib/utils/fcm_service.dart
+lib/utils/fcm_service.dart.firebase/

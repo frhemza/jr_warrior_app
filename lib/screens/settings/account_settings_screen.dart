@@ -127,7 +127,7 @@ class AccountSettingsScreen extends StatefulWidget {
 class _AccountSettingsScreenState extends State<AccountSettingsScreen> {
   final FirebaseAuth _auth = FirebaseAuth.instance;
   final FirebaseFirestore _firestore = FirebaseFirestore.instance;
-  static const String _coachWhatsAppNumber = '923312277735';
+  static const String _coachWhatsAppNumber = '923359999755';
   final ImagePicker _picker = ImagePicker();
 
   late TextEditingController _nameController;

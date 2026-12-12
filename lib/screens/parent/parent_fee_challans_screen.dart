@@ -264,7 +264,7 @@ class _ParentFeeChallansScreenState extends State<ParentFeeChallansScreen>
         final String allDetailsText = '''
 Bank: $bankName
 Account Title: $accountTitle
-Account No / IBAN: $accountNumber
+Account No: $accountNumber
 ${iban.isNotEmpty && iban != accountNumber ? 'IBAN: $iban\n' : ''}${mobileAccount.isNotEmpty ? 'JazzCash / Easypaisa: $mobileAccount' : ''}
 '''.trim();
 
@@ -327,7 +327,7 @@ ${iban.isNotEmpty && iban != accountNumber ? 'IBAN: $iban\n' : ''}${mobileAccoun
                   const SizedBox(height: 10),
                   _buildDetailRow('Bank:', bankName),
                   _buildDetailRow('Account Title:', accountTitle),
-                  _buildDetailRow('Account No / IBAN:', accountNumber),
+                  _buildDetailRow('Account No:', accountNumber),
                   if (iban.isNotEmpty && iban != accountNumber)
                     _buildDetailRow('IBAN:', iban),
                   if (mobileAccount.isNotEmpty)

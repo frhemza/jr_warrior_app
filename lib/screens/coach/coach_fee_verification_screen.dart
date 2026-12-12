@@ -231,7 +231,7 @@ class _CoachFeeVerificationScreenState extends State<CoachFeeVerificationScreen>
                 const SizedBox(height: 10),
                 _buildDetailRow('Bank:', bankName),
                 _buildDetailRow('Account Title:', accountTitle),
-                _buildDetailRow('Account No / IBAN:', accountNumber),
+                _buildDetailRow('Account No:', accountNumber),
                 if (iban.isNotEmpty && iban != accountNumber)
                   _buildDetailRow('IBAN:', iban),
                 if (mobileAccount.isNotEmpty)

@@ -37,7 +37,7 @@ class _CodeDetailScreenState extends State<CodeDetailScreen> {
   bool _isSubmitting = false;
   final Map<String, Uint8List> _base64Cache = {};
 
-  late final Stream<DocumentSnapshot> _childStream;
+  late Stream<DocumentSnapshot> _childStream;
   String? _activeApprovalCodeId;
   String? _activeCodeId;
   Stream<DocumentSnapshot>? _approvalStream;
@@ -46,7 +46,25 @@ class _CodeDetailScreenState extends State<CodeDetailScreen> {
   @override
   void initState() {
     super.initState();
-    _childStream = _firestore.collection('children').doc(widget.childId).snapshots();
+    _childStream =
+        _firestore.collection('children').doc(widget.childId).snapshots();
+  }
+
+  @override
+  void didUpdateWidget(covariant CodeDetailScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.childId != widget.childId) {
+      _childStream =
+          _firestore.collection('children').doc(widget.childId).snapshots();
+      _activeApprovalCodeId = null;
+      _approvalStream = null;
+    }
+    if (oldWidget.codeId != widget.codeId) {
+      _activeApprovalCodeId = null;
+      _approvalStream = null;
+      _activeCodeId = null;
+      _codeStream = null;
+    }
   }
 
   @override
@@ -102,13 +120,16 @@ class _CodeDetailScreenState extends State<CodeDetailScreen> {
             : code.id.trim();
     final String approvalDocId = '${child.id}_$resolvedCodeId';
 
-    setState(() {
-      _isSubmitting = true;
+    if (_activeApprovalCodeId != approvalDocId || _approvalStream == null) {
       _activeApprovalCodeId = approvalDocId;
       _approvalStream = _firestore
           .collection('approvals_queue')
           .doc(approvalDocId)
           .snapshots();
+    }
+
+    setState(() {
+      _isSubmitting = true;
     });
 
     try {
@@ -311,8 +332,16 @@ class _CodeDetailScreenState extends State<CodeDetailScreen> {
   }
 
   Widget _buildRejectedBanner(Map<String, dynamic> approvalData, Map<String, dynamic> childData) {
-    final String coachNote = approvalData['coachNote'] ?? approvalData['coach_note'] ?? approvalData['feedback'] ?? 'Keep pushing forward, a true warrior learns from every attempt!';
-    final String? coachId = approvalData['coachId'] ?? approvalData['coach_id'] ?? childData['coachId'] ?? childData['coach_id'];
+    final String coachNote = (approvalData['coachNote'] ??
+            approvalData['coach_note'] ??
+            approvalData['feedback'] ??
+            'Keep pushing forward, a true warrior learns from every attempt!')
+        .toString();
+    final String? coachId = (approvalData['coachId'] ??
+            approvalData['coach_id'] ??
+            childData['coachId'] ??
+            childData['coach_id'])
+        ?.toString();
 
     return Padding(
       padding: const EdgeInsets.only(bottom: 16.0),
@@ -328,35 +357,40 @@ class _CodeDetailScreenState extends State<CodeDetailScreen> {
           child: Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              FutureBuilder<DocumentSnapshot>(
-                future: coachId != null && coachId.isNotEmpty
-                    ? _firestore.collection('users').doc(coachId).get()
-                    : _firestore.collection('users').where('role', isEqualTo: 'coach').limit(1).get().then((snapshot) => snapshot.docs.first),
+              FutureBuilder<DocumentSnapshot?>(
+                future: () async {
+                  if (coachId != null && coachId.trim().isNotEmpty) {
+                    return _firestore.collection('users').doc(coachId.trim()).get();
+                  }
+                  final snap = await _firestore
+                      .collection('users')
+                      .where('role', isEqualTo: 'coach')
+                      .limit(1)
+                      .get();
+                  return snap.docs.isNotEmpty ? snap.docs.first : null;
+                }(),
                 builder: (context, userSnap) {
                   String? coachPhoto;
                   String coachName = 'Coach';
 
-                  if (userSnap.hasData && userSnap.data != null) {
-                    if (userSnap.data is DocumentSnapshot && (userSnap.data as DocumentSnapshot).exists) {
-                      final data = (userSnap.data as DocumentSnapshot).data() as Map<String, dynamic>?;
-                      coachPhoto = data?['photoBase64'] ?? data?['photoUrl'] ?? data?['profileImage'];
-                      coachName = data?['name'] ?? 'Coach';
-                    } else if (userSnap.data is QuerySnapshot && (userSnap.data as QuerySnapshot).docs.isNotEmpty) {
-                      final data = (userSnap.data as QuerySnapshot).docs.first.data() as Map<String, dynamic>?;
-                      coachPhoto = data?['photoBase64'] ?? data?['photoUrl'] ?? data?['profileImage'];
-                      coachName = data?['name'] ?? 'Coach';
-                    }
+                  final doc = userSnap.data;
+                  if (doc != null && doc.exists) {
+                    final data = doc.data() as Map<String, dynamic>?;
+                    coachPhoto = (data?['photoBase64'] ??
+                            data?['photoUrl'] ??
+                            data?['profileImage'])
+                        ?.toString();
+                    coachName = (data?['name'] ?? 'Coach').toString();
                   }
+
+                  final avatarBytes = _decodeCachedBase64(coachPhoto);
 
                   return CircleAvatar(
                     radius: 22,
                     backgroundColor: const Color(0xFFFEE2E2),
-                    backgroundImage: (coachPhoto != null && coachPhoto.isNotEmpty)
-                        ? MemoryImage(base64Decode(
-                            coachPhoto.contains(',') ? coachPhoto.split(',').last : coachPhoto,
-                          ))
-                        : null,
-                    child: (coachPhoto == null || coachPhoto.isEmpty)
+                    backgroundImage:
+                        avatarBytes != null ? MemoryImage(avatarBytes) : null,
+                    child: avatarBytes == null
                         ? Text(
                             coachName.isNotEmpty ? coachName[0].toUpperCase() : 'C',
                             style: GoogleFonts.sourceSans3(
@@ -425,9 +459,10 @@ class _CodeDetailScreenState extends State<CodeDetailScreen> {
 
         final childDocData = childSnap.data!.data() as Map<String, dynamic>? ?? {};
         final child = Child.fromDoc(childSnap.data!);
-        final targetCodeId = (widget.codeId != null && widget.codeId!.isNotEmpty)
-            ? widget.codeId!
-            : child.currentCodeId;
+        final targetCodeId =
+            (widget.codeId != null && widget.codeId!.trim().isNotEmpty)
+                ? widget.codeId!.trim()
+                : child.currentCodeId.trim();
 
         final approvalDocId = '${child.id}_$targetCodeId';
         if (_activeApprovalCodeId != approvalDocId || _approvalStream == null) {
@@ -485,8 +520,17 @@ class _CodeDetailScreenState extends State<CodeDetailScreen> {
                 }
 
                 final code = WarriorCode.fromDoc(codeSnap.data!);
-                final bool isCompletedInChild = child.codesCompleted.contains(code.id);
-                final bool isApproved = approvalStatus == 'approved' || isCompletedInChild;
+                final String normalizedCodeId = code.id.trim().isNotEmpty
+                    ? code.id.trim()
+                    : targetCodeId;
+                final Set<String> completedIds = child.codesCompleted
+                    .map((e) => e.toString().trim())
+                    .where((id) => id.isNotEmpty)
+                    .toSet();
+                final bool isCompletedInChild =
+                    completedIds.contains(normalizedCodeId);
+                final bool isApproved =
+                    approvalStatus == 'approved' || isCompletedInChild;
                 final bool isRejected = approvalStatus == 'rejected' || approvalStatus == 'rejections';
                 final bool isPending = approvalStatus == 'pending' || _isSubmitting;
 

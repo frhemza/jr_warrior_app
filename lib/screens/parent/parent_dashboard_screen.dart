@@ -149,7 +149,6 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
   final FirebaseAuth _auth = FirebaseAuth.instance;
   final FirebaseFirestore _firestore = FirebaseFirestore.instance;
 
-  String? _selectedChildId;
   DateTime? _localLastNotificationsSeenAt;
 
   // Tracks dismissed level banners immediately in UI state
@@ -157,6 +156,10 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
   final Set<String> _seededInitialLevels = {};
   final Map<String, Uint8List> _decodedImageCache = {};
   final Set<String> _ageSyncedChildIds = {};
+
+  // Tracks newly earned trophies shown in popup
+  final Map<String, Set<String>> _acknowledgedTrophies = {};
+  bool _isShowingTrophyPopup = false;
 
   late final Stream<QuerySnapshot> _noticesStream;
   late final Stream<QuerySnapshot> _warriorCodesStream;
@@ -188,10 +191,10 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
   @override
   void initState() {
     super.initState();
-    _noticesStream = _firestore.collection('notices').snapshots();
-    _warriorCodesStream = _firestore.collection('warrior_codes').snapshots();
-    _eventsStream = _firestore.collection('events').snapshots();
-    _highlightsStream = _firestore.collection('highlights').snapshots();
+    _noticesStream = _firestore.collection('notices').snapshots().asBroadcastStream();
+    _warriorCodesStream = _firestore.collection('warrior_codes').snapshots().asBroadcastStream();
+    _eventsStream = _firestore.collection('events').snapshots().asBroadcastStream();
+    _highlightsStream = _firestore.collection('highlights').snapshots().asBroadcastStream();
   }
 
   Uint8List? _decodeCachedBytes(String? raw) {
@@ -287,6 +290,236 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
     } catch (e) {
       debugPrint('Failed to update lastSeenParentLevel: $e');
     }
+  }
+
+  List<String> _extractTrophyKeys(Map<String, dynamic> data) {
+    final List<dynamic> rawTrophies =
+        (data['trophiesEarned'] as List?) ?? const [];
+    final List<String> keys = [];
+    for (int i = 0; i < rawTrophies.length; i++) {
+      final item = rawTrophies[i];
+      if (item == null) continue;
+      final String title = item is Map
+          ? (item['title'] ?? item['name'] ?? item['text'] ?? '')
+              .toString()
+              .trim()
+          : item.toString().trim();
+      if (title.isEmpty) continue;
+      keys.add('${i}_$title');
+    }
+    return keys;
+  }
+
+  String _extractTrophyTitle(dynamic item) {
+    if (item is Map) {
+      return (item['title'] ?? item['name'] ?? item['text'] ?? 'Trophy')
+          .toString()
+          .trim();
+    }
+    return item.toString().trim();
+  }
+
+  Future<void> _acknowledgeTrophy(String childId, String trophyKey) async {
+    final updated = Set<String>.from(_acknowledgedTrophies[childId] ?? const {});
+    updated.add(trophyKey);
+    if (mounted) {
+      setState(() {
+        _acknowledgedTrophies[childId] = updated;
+      });
+    }
+
+    try {
+      await _firestore.collection('children').doc(childId).update({
+        'lastSeenParentTrophies': FieldValue.arrayUnion([trophyKey]),
+      });
+    } catch (e) {
+      debugPrint('Failed to update lastSeenParentTrophies: $e');
+    }
+  }
+
+  void _checkAndShowNewTrophyPopup(List<QueryDocumentSnapshot> childrenDocs) {
+    if (_isShowingTrophyPopup || !mounted) return;
+
+    for (final doc in childrenDocs) {
+      final data = doc.data() as Map<String, dynamic>;
+      final status = (data['status'] ?? 'in_progress').toString();
+      if (status == 'pending_coach_approval') continue;
+
+      final String childId = doc.id;
+      final List<dynamic> rawTrophies =
+          (data['trophiesEarned'] as List?) ?? const [];
+      if (rawTrophies.isEmpty) continue;
+
+      final List<String> currentKeys = _extractTrophyKeys(data);
+      if (currentKeys.isEmpty) continue;
+
+      // Treat null lastSeenParentTrophies as empty so newly awarded trophies still show the popup
+
+      final Set<String> seenSet = {
+        ...((data['lastSeenParentTrophies'] as List?) ?? const [])
+            .map((e) => e.toString()),
+        ...(_acknowledgedTrophies[childId] ?? const <String>{}),
+      };
+
+      for (int i = 0; i < rawTrophies.length; i++) {
+        final String title = _extractTrophyTitle(rawTrophies[i]);
+        if (title.isEmpty) continue;
+        final String key = '${i}_$title';
+        if (!seenSet.contains(key)) {
+          final String warriorName =
+              (data['name'] ?? 'Your Warrior').toString().trim();
+          final String? rawPhoto = (data['photoBase64'] as String?) ??
+              (data['photoUrl'] as String?);
+          final ImageProvider? avatarProvider = _decodeAvatarProvider(rawPhoto);
+
+          _isShowingTrophyPopup = true;
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted) {
+              _isShowingTrophyPopup = false;
+              return;
+            }
+            _showNewTrophyPopup(
+              childId: childId,
+              trophyKey: key,
+              warriorName: warriorName,
+              trophyName: title,
+              avatarProvider: avatarProvider,
+            );
+          });
+          return;
+        }
+      }
+    }
+  }
+
+  void _showNewTrophyPopup({
+    required String childId,
+    required String trophyKey,
+    required String warriorName,
+    required String trophyName,
+    ImageProvider? avatarProvider,
+  }) {
+    final String safeName =
+        warriorName.trim().isEmpty ? 'Your Warrior' : warriorName.trim();
+    final String initial = safeName.isNotEmpty ? safeName[0].toUpperCase() : 'W';
+
+    showDialog(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogCtx) => AlertDialog(
+        backgroundColor: kWarmCream,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        contentPadding: const EdgeInsets.fromLTRB(22, 24, 22, 16),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            CircleAvatar(
+              radius: 34,
+              backgroundColor: kDeepOlive,
+              backgroundImage: avatarProvider,
+              child: avatarProvider == null
+                  ? Text(
+                      initial,
+                      style: GoogleFonts.sourceSans3(
+                        color: kWarmCream,
+                        fontWeight: FontWeight.bold,
+                        fontSize: 25,
+                      ),
+                    )
+                  : null,
+            ),
+            const SizedBox(height: 12),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+              decoration: BoxDecoration(
+                color: const Color(0xFFFEF3C7),
+                borderRadius: BorderRadius.circular(20),
+              ),
+              child: Text(
+                '🏆 New Trophy Earned',
+                style: GoogleFonts.sourceSans3(
+                  fontSize: 12,
+                  fontWeight: FontWeight.bold,
+                  color: const Color(0xFF92400E),
+                ),
+              ),
+            ),
+            const SizedBox(height: 10),
+            Text(
+              'Congratulations, $safeName!',
+              textAlign: TextAlign.center,
+              style: GoogleFonts.sourceSans3(
+                fontSize: 21,
+                fontWeight: FontWeight.bold,
+                color: kDeepOlive,
+              ),
+            ),
+            const SizedBox(height: 12),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: const Color(0xFFFFFBEB),
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: const Color(0xFFFDE68A), width: 1.5),
+              ),
+              child: Column(
+                children: [
+                  Text(
+                    '🏅 $trophyName',
+                    textAlign: TextAlign.center,
+                    style: GoogleFonts.sourceSans3(
+                      fontSize: 16,
+                      fontWeight: FontWeight.bold,
+                      color: const Color(0xFF78350F),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    'Congratulations! Your child did a wonderful job earning this trophy today. We\'re so proud of their hard work and dedication, and we know you are too. Thank you for all the support you give them behind the scenes!',
+                    textAlign: TextAlign.center,
+                    style: GoogleFonts.sourceSans3(
+                      fontSize: 13.5,
+                      height: 1.4,
+                      color: const Color(0xFF92400E),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          SizedBox(
+            width: double.infinity,
+            child: ElevatedButton(
+              onPressed: () async {
+                Navigator.pop(dialogCtx);
+                await _acknowledgeTrophy(childId, trophyKey);
+                _isShowingTrophyPopup = false;
+              },
+              style: ElevatedButton.styleFrom(
+                backgroundColor: kDeepOlive,
+                foregroundColor: kWarmCream,
+                padding: const EdgeInsets.symmetric(vertical: 12),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12),
+                ),
+              ),
+              child: Text(
+                'Awesome!',
+                style: GoogleFonts.sourceSans3(
+                  fontWeight: FontWeight.bold,
+                  fontSize: 15,
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    ).whenComplete(() {
+      _isShowingTrophyPopup = false;
+    });
   }
 
   Widget _buildLevelChangeBannerSection(
@@ -960,19 +1193,15 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
           errorBuilder: (_, __, ___) => const SizedBox.shrink(),
         );
       }
-      try {
-        final cleanBase64 =
-            source.contains(',') ? source.split(',').last.trim() : source;
-        return Image.memory(
-          base64Decode(cleanBase64),
-          width: double.infinity,
-          fit: BoxFit.contain,
-          gaplessPlayback: true,
-          errorBuilder: (_, __, ___) => const SizedBox.shrink(),
-        );
-      } catch (_) {
-        return const SizedBox.shrink();
-      }
+      final bytes = _decodeCachedBytes(source);
+      if (bytes == null) return const SizedBox.shrink();
+      return Image.memory(
+        bytes,
+        width: double.infinity,
+        fit: BoxFit.contain,
+        gaplessPlayback: true,
+        errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+      );
     }
 
     showDialog(
@@ -1100,17 +1329,8 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
     final bool isUploadedVideo =
         hasVideoUrl && trimmedVideoUrl.contains('firebasestorage.googleapis.com');
 
-    Uint8List? imageBytes;
-    if (hasImage) {
-      try {
-        final cleaned = trimmedPhoto.contains(',')
-            ? trimmedPhoto.split(',').last
-            : trimmedPhoto;
-        imageBytes = base64Decode(cleaned);
-      } catch (_) {
-        imageBytes = null;
-      }
-    }
+    final Uint8List? imageBytes =
+        hasImage ? _decodeCachedBytes(trimmedPhoto) : null;
 
     Future<void> openVideoLink() async {
       final Uri? uri = Uri.tryParse(trimmedVideoUrl);
@@ -1359,65 +1579,37 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
                       ),
                     ),
                   ),
-                if (imageBytes != null || hasVideoUrl)
+                if (imageBytes == null && hasVideoUrl)
                   Padding(
                     padding: const EdgeInsets.fromLTRB(20, 4, 20, 20),
                     child: Row(
                       mainAxisAlignment: MainAxisAlignment.end,
                       children: [
-                        if (imageBytes != null)
-                          ElevatedButton.icon(
-                            onPressed: () =>
-                                _downloadPhotoBytes(imageBytes!, title: title),
-                            style: ElevatedButton.styleFrom(
-                              backgroundColor: kTerracotta,
-                              foregroundColor: Colors.white,
-                              elevation: 0,
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 16,
-                                vertical: 10,
-                              ),
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(12),
-                              ),
+                        OutlinedButton.icon(
+                          onPressed: () =>
+                              _downloadOrOpenVideo(trimmedVideoUrl),
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: kDeepOlive,
+                            side: BorderSide(
+                              color: kDeepOlive.withOpacity(0.3),
                             ),
-                            icon: const Icon(Icons.download_rounded, size: 18),
-                            label: Text(
-                              'Download Photo',
-                              style: GoogleFonts.sourceSans3(
-                                fontWeight: FontWeight.bold,
-                                fontSize: 14,
-                              ),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 16,
+                              vertical: 10,
                             ),
-                          )
-                        else if (hasVideoUrl)
-                          OutlinedButton.icon(
-                            onPressed: () =>
-                                _downloadOrOpenVideo(trimmedVideoUrl),
-                            style: OutlinedButton.styleFrom(
-                              foregroundColor: kDeepOlive,
-                              side: BorderSide(
-                                color: kDeepOlive.withOpacity(0.3),
-                              ),
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 16,
-                                vertical: 10,
-                              ),
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(12),
-                              ),
-                            ),
-                            icon: const Icon(Icons.download_rounded, size: 18),
-                            label: Text(
-                              isInstagramReel
-                                  ? 'Open / Download Reel'
-                                  : 'Open / Download Video',
-                              style: GoogleFonts.sourceSans3(
-                                fontWeight: FontWeight.bold,
-                                fontSize: 14,
-                              ),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(12),
                             ),
                           ),
+                          icon: const Icon(Icons.open_in_new_rounded, size: 18),
+                          label: Text(
+                            isInstagramReel ? 'Open Reel' : 'Open Video',
+                            style: GoogleFonts.sourceSans3(
+                              fontWeight: FontWeight.bold,
+                              fontSize: 14,
+                            ),
+                          ),
+                        ),
                       ],
                     ),
                   )
@@ -1429,46 +1621,6 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
         ),
       ),
     );
-  }
-
-  String _sanitizeFileName(String input) {
-    final cleaned = input
-        .toLowerCase()
-        .replaceAll(RegExp(r'[^a-z0-9]+'), '_')
-        .replaceAll(RegExp(r'^_+|_+$'), '');
-    return cleaned.isEmpty ? 'class_moment' : cleaned;
-  }
-
-  Future<void> _downloadPhotoBytes(
-    Uint8List bytes, {
-    required String title,
-  }) async {
-    final fileName = '${_sanitizeFileName(title)}.jpg';
-    if (kIsWeb) {
-      final dataUri = Uri.dataFromBytes(bytes, mimeType: 'image/jpeg');
-      final launched = await launchUrl(
-        dataUri,
-        mode: LaunchMode.platformDefault,
-      );
-      if (!launched && mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Tap and hold the image to save $fileName.'),
-            behavior: SnackBarBehavior.floating,
-          ),
-        );
-      }
-      return;
-    }
-
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('Tap the photo to view full screen and save ($fileName).'),
-          behavior: SnackBarBehavior.floating,
-        ),
-      );
-    }
   }
 
   Future<void> _downloadOrOpenVideo(String videoUrl) async {
@@ -2194,6 +2346,7 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
                               'currentCodeId': 'HrrpiYZBTzVGcipe9CSk',
                               'level': 1,
                               'lastSeenParentLevel': 1,
+                              'lastSeenParentTrophies': [],
                               'codesCompleted': [],
                               'trophiesEarned': [],
                               'photoBase64': selectedPhotoBase64,
@@ -2251,6 +2404,7 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
   @override
   Widget build(BuildContext context) {
     final user = _auth.currentUser;
+    _ensureUserStreams(user?.uid);
 
     return Scaffold(
       backgroundColor: kWarmCream,
@@ -2307,19 +2461,7 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
         ),
         actions: [
           StreamBuilder<DocumentSnapshot>(
-            stream: () {
-              if (user == null) {
-                _activeUserId = null;
-                _userDocStream = null;
-                return const Stream<DocumentSnapshot>.empty();
-              }
-              if (_activeUserId != user.uid || _userDocStream == null) {
-                _activeUserId = user.uid;
-                _userDocStream =
-                    _firestore.collection('users').doc(user.uid).snapshots();
-              }
-              return _userDocStream!;
-            }(),
+            stream: _userDocStream ?? const Stream<DocumentSnapshot>.empty(),
             builder: (context, userSnapshot) {
               final userData =
                   userSnapshot.data?.data() as Map<String, dynamic>?;
@@ -2410,19 +2552,10 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
       body: user == null
           ? const Center(child: Text('Please sign in.'))
           : StreamBuilder<QuerySnapshot>(
-              stream: () {
-                if (_activeUserId != user.uid) {
-                  _activeUserId = user.uid;
-                  _userDocStream =
-                      _firestore.collection('users').doc(user.uid).snapshots();
-                }
-                return _firestore
-                    .collection('children')
-                    .where('parentId', isEqualTo: user.uid)
-                    .snapshots();
-              }(),
+              stream: _childrenStream,
               builder: (context, snapshot) {
-                if (snapshot.connectionState == ConnectionState.waiting) {
+                if (!snapshot.hasData &&
+                    snapshot.connectionState == ConnectionState.waiting) {
                   return const Center(
                     child: CircularProgressIndicator(color: kTerracotta),
                   );
@@ -2433,6 +2566,7 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
                 }
 
                 final childrenDocs = snapshot.data!.docs;
+                _checkAndShowNewTrophyPopup(childrenDocs);
 
                 final children = childrenDocs.map((doc) {
                   final data = doc.data() as Map<String, dynamic>;
@@ -2469,9 +2603,7 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
                     const SizedBox(height: 20),
                     _buildEditorialLibraryBanner(),
                     const SizedBox(height: 20),
-                    _buildEventsSection(),
-                  const SizedBox(height: 16),
-                  _buildHighlightsSection(),
+                    _buildEventsAndMomentsCards(),
                 ],
               );
             },
@@ -2560,9 +2692,6 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
                   child: InkWell(
                     borderRadius: BorderRadius.circular(18),
                     onTap: () {
-                      setState(() {
-                        _selectedChildId = child.id;
-                      });
                       _openWarriorProfileSheet(
                         childId: child.id,
                         fallbackChild: child,
@@ -2857,7 +2986,7 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
 
   Widget _buildRecentNotificationBanner() {
     return StreamBuilder<QuerySnapshot>(
-      stream: _firestore.collection('notices').snapshots(),
+      stream: _noticesStream,
       builder: (context, snapshot) {
         if (snapshot.hasError) {
           debugPrint('Notices banner stream error: ${snapshot.error}');
@@ -3057,6 +3186,7 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
         (childData['feeStatus'] ?? child.feeStatus ?? 'due').toString().toLowerCase();
     final String? photoBase64 =
         (childData['photoBase64'] as String?) ?? (childData['photoUrl'] as String?);
+    final Uint8List? profilePhotoBytes = _decodeCachedBytes(photoBase64);
     final List completedCodes =
         (childData['codesCompleted'] as List?) ?? child.codesCompleted;
     final List rawTrophies =
@@ -3133,16 +3263,10 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
               CircleAvatar(
                 radius: 34,
                 backgroundColor: kDeepOlive,
-                backgroundImage: (photoBase64 != null && photoBase64.isNotEmpty)
-                    ? MemoryImage(
-                        base64Decode(
-                          photoBase64.contains(',')
-                              ? photoBase64.split(',').last
-                              : photoBase64,
-                        ),
-                      )
+                backgroundImage: profilePhotoBytes != null
+                    ? MemoryImage(profilePhotoBytes)
                     : null,
-                child: (photoBase64 == null || photoBase64.isEmpty)
+                child: profilePhotoBytes == null
                     ? Text(
                         child.name.isNotEmpty
                             ? child.name[0].toUpperCase()
@@ -3766,379 +3890,681 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
     );
   }
 
-  Widget _buildEventsSection() {
+  Widget _buildEventsAndMomentsCards() {
     return StreamBuilder<QuerySnapshot>(
-      stream: _firestore.collection('events').snapshots(),
-      builder: (context, snapshot) {
-        final docs = (snapshot.hasData && snapshot.data!.docs.isNotEmpty)
-            ? List<QueryDocumentSnapshot>.from(snapshot.data!.docs)
-            : <QueryDocumentSnapshot>[];
+      stream: _eventsStream,
+      builder: (context, eventsSnapshot) {
+        final int eventsCount = eventsSnapshot.data?.docs.length ?? 0;
 
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              'Upcoming Events & Guests',
-              style: GoogleFonts.sourceSans3(
-                fontSize: 18,
-                fontWeight: FontWeight.bold,
-                color: kDeepOlive,
-              ),
-            ),
-            const SizedBox(height: 8),
-            docs.isEmpty
-                ? Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.all(16),
-                    decoration: BoxDecoration(
-                      color: Colors.white,
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(color: kDeepOlive.withOpacity(0.12)),
-                    ),
-                    child: Text(
-                      'No scheduled upcoming events or guest sessions.',
-                      style: GoogleFonts.sourceSans3(
-                        color: kDeepOlive.withOpacity(0.6),
-                      ),
-                    ),
-                  )
-                : SizedBox(
-                    height: docs.length > 1 ? 236 : 112,
-                    child: GridView.builder(
-                      scrollDirection: Axis.horizontal,
-                      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                        crossAxisCount: docs.length > 1 ? 2 : 1,
-                        mainAxisSpacing: 12,
-                        crossAxisSpacing: 12,
-                        mainAxisExtent: 210,
-                      ),
-                      itemCount: docs.length,
-                      itemBuilder: (context, index) {
-                        final doc = docs[index];
-                        final data = doc.data() as Map<String, dynamic>;
-                        final event = UpcomingEvent.fromMap(doc.id, data);
-                        final String postedDate = _formatPostedDate(
-                          data['eventDate'] ?? data['createdAt'],
-                        );
+        return StreamBuilder<QuerySnapshot>(
+          stream: _highlightsStream,
+          builder: (context, highlightsSnapshot) {
+            final int momentsCount = highlightsSnapshot.data?.docs.length ?? 0;
 
-                        return GestureDetector(
-                          onTap: () => _showEventDetailModal(
-                            event,
-                            postedDate: postedDate,
-                          ),
-                          child: Container(
-                            padding: const EdgeInsets.all(12),
-                            decoration: BoxDecoration(
-                              color: Colors.white,
-                              borderRadius: BorderRadius.circular(12),
-                              border: Border.all(
-                                color: kDeepOlive.withOpacity(0.12),
-                              ),
-                            ),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              children: [
-                                Row(
-                                  children: [
-                                    Flexible(
-                                      child: Text(
-                                        event.category.toUpperCase(),
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: GoogleFonts.sourceSans3(
-                                          fontSize: 10,
-                                          fontWeight: FontWeight.bold,
-                                          color: kTerracotta,
-                                        ),
-                                      ),
-                                    ),
-                                    if (postedDate.isNotEmpty) ...[
-                                      Text(
-                                        ' • $postedDate',
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: GoogleFonts.sourceSans3(
-                                          fontSize: 10,
-                                          fontWeight: FontWeight.w600,
-                                          color: kDeepOlive.withOpacity(0.55),
-                                        ),
-                                      ),
-                                    ],
-                                  ],
-                                ),
-                                const SizedBox(height: 4),
-                                Text(
-                                  event.title,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: GoogleFonts.sourceSans3(
-                                    fontWeight: FontWeight.bold,
-                                    color: kDeepOlive,
-                                  ),
-                                ),
-                                const SizedBox(height: 4),
-                                Text(
-                                  event.description,
-                                  maxLines: 2,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: GoogleFonts.sourceSans3(
-                                    fontSize: 12,
-                                    color: kDeepOlive.withOpacity(0.65),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        );
-                      },
-                    ),
+            return Row(
+              children: [
+                Expanded(
+                  child: _buildDashboardFeatureCard(
+                    title: 'Upcoming Events',
+                    subtitle: 'Sessions & guest talks',
+                    count: eventsCount,
+                    icon: Icons.event_note_rounded,
+                    accentColor: kDeepOlive,
+                    onTap: _showUpcomingEventsSheet,
                   ),
-          ],
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: _buildDashboardFeatureCard(
+                    title: 'Class Moments',
+                    subtitle: 'Photos, clips & highlights',
+                    count: momentsCount,
+                    icon: Icons.photo_library_rounded,
+                    accentColor: kTerracotta,
+                    onTap: _showClassMomentsSheet,
+                  ),
+                ),
+              ],
+            );
+          },
         );
       },
     );
   }
 
+  Widget _buildDashboardFeatureCard({
+    required String title,
+    required String subtitle,
+    required int count,
+    required IconData icon,
+    required Color accentColor,
+    required VoidCallback onTap,
+  }) {
+    final bool isTerracotta = accentColor == kTerracotta;
 
-
-  Widget _buildHighlightsSection() {
-    return StreamBuilder<QuerySnapshot>(
-      stream: _firestore.collection('highlights').snapshots(),
-      builder: (context, snapshot) {
-        if (snapshot.hasError) {
-          debugPrint('Highlights stream error: ${snapshot.error}');
-          return const SizedBox.shrink();
-        }
-
-        final docs = snapshot.hasData
-            ? List<QueryDocumentSnapshot>.from(snapshot.data!.docs)
-            : <QueryDocumentSnapshot>[];
-
-        docs.sort((a, b) {
-          final dataA = a.data() as Map<String, dynamic>;
-          final dataB = b.data() as Map<String, dynamic>;
-
-          final timeA = (dataA['createdAt'] is Timestamp)
-              ? (dataA['createdAt'] as Timestamp).toDate()
-              : DateTime(0);
-          final timeB = (dataB['createdAt'] is Timestamp)
-              ? (dataB['createdAt'] as Timestamp).toDate()
-              : DateTime(0);
-
-          return timeB.compareTo(timeA);
-        });
-
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              'Class Moments & Highlights',
-              style: GoogleFonts.sourceSans3(
-                fontSize: 18,
-                fontWeight: FontWeight.bold,
-                color: kDeepOlive,
-              ),
+    return Material(
+      color: Colors.white,
+      borderRadius: BorderRadius.circular(18),
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(18),
+        child: Container(
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(
+              color: isTerracotta
+                  ? kTerracotta.withOpacity(0.28)
+                  : kDeepOlive.withOpacity(0.16),
+              width: 1.2,
             ),
-            const SizedBox(height: 8),
-            docs.isEmpty
-                ? Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.all(16),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Container(
+                    padding: const EdgeInsets.all(9),
                     decoration: BoxDecoration(
-                      color: Colors.white,
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(color: kDeepOlive.withOpacity(0.12)),
+                      color: isTerracotta
+                          ? kTerracotta.withOpacity(0.12)
+                          : kDeepOlive.withOpacity(0.08),
+                      borderRadius: BorderRadius.circular(11),
+                    ),
+                    child: Icon(
+                      icon,
+                      color: accentColor,
+                      size: 20,
+                    ),
+                  ),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 9,
+                      vertical: 4,
+                    ),
+                    decoration: BoxDecoration(
+                      color: isTerracotta
+                          ? kTerracotta.withOpacity(0.12)
+                          : kDeepOlive.withOpacity(0.08),
+                      borderRadius: BorderRadius.circular(10),
                     ),
                     child: Text(
-                      'No class highlights or moment clips posted yet.',
+                      '$count',
                       style: GoogleFonts.sourceSans3(
+                        fontSize: 12,
+                        fontWeight: FontWeight.bold,
+                        color: accentColor,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 14),
+              Text(
+                title,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: GoogleFonts.sourceSans3(
+                  fontSize: 16,
+                  fontWeight: FontWeight.bold,
+                  height: 1.2,
+                  color: kDeepOlive,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      subtitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: GoogleFonts.sourceSans3(
+                        fontSize: 12,
                         color: kDeepOlive.withOpacity(0.6),
                       ),
                     ),
-                  )
-                : SizedBox(
-                    height: docs.length > 1 ? 292 : 140,
-                    child: GridView.builder(
-                      scrollDirection: Axis.horizontal,
-                      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                        crossAxisCount: docs.length > 1 ? 2 : 1,
-                        mainAxisSpacing: 12,
-                        crossAxisSpacing: 12,
-                        mainAxisExtent: 195,
+                  ),
+                  const SizedBox(width: 4),
+                  Icon(
+                    Icons.chevron_right_rounded,
+                    size: 18,
+                    color: isTerracotta
+                        ? kTerracotta
+                        : kDeepOlive.withOpacity(0.65),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _showUpcomingEventsSheet() {
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: kWarmCream,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (sheetCtx) {
+        return DraggableScrollableSheet(
+          initialChildSize: 0.72,
+          minChildSize: 0.45,
+          maxChildSize: 0.92,
+          expand: false,
+          builder: (context, scrollController) {
+            return StreamBuilder<QuerySnapshot>(
+              stream: _firestore.collection('events').snapshots(),
+              builder: (context, snapshot) {
+                if (snapshot.connectionState == ConnectionState.waiting) {
+                  return const Center(
+                    child: CircularProgressIndicator(color: kTerracotta),
+                  );
+                }
+
+                final docs = (snapshot.hasData && snapshot.data!.docs.isNotEmpty)
+                    ? List<QueryDocumentSnapshot>.from(snapshot.data!.docs)
+                    : <QueryDocumentSnapshot>[];
+
+                docs.sort((a, b) {
+                  final dataA = a.data() as Map<String, dynamic>;
+                  final dataB = b.data() as Map<String, dynamic>;
+
+                  final dateA = _parseArticleDate(
+                          dataA['eventDate'] ?? dataA['createdAt']) ??
+                      DateTime(0);
+                  final dateB = _parseArticleDate(
+                          dataB['eventDate'] ?? dataB['createdAt']) ??
+                      DateTime(0);
+
+                  return dateB.compareTo(dateA);
+                });
+
+                return Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Center(
+                        child: Container(
+                          width: 40,
+                          height: 4,
+                          margin: const EdgeInsets.only(bottom: 14),
+                          decoration: BoxDecoration(
+                            color: kDeepOlive.withOpacity(0.25),
+                            borderRadius: BorderRadius.circular(2),
+                          ),
+                        ),
                       ),
-                      itemCount: docs.length,
-                      itemBuilder: (context, index) {
-                        final data = docs[index].data() as Map<String, dynamic>;
-                        final String title =
-                            (data['title'] ?? 'Class Moment').toString();
-                        final String caption =
-                            (data['caption'] ?? '').toString().trim();
-                        final String photoBase64 =
-                            (data['photoBase64'] ?? '').toString().trim();
-                        final String videoUrl =
-                            (data['videoUrl'] ?? '').toString().trim();
-
-                        final bool hasVideo =
-                            (data['isVideo'] == true) || videoUrl.isNotEmpty;
-                        final bool isInstagramReel = videoUrl.isNotEmpty &&
-                            videoUrl.toLowerCase().contains('instagram.com');
-
-                        Uint8List? imageBytes;
-                        if (photoBase64.isNotEmpty) {
-                          try {
-                            final cleaned = photoBase64.contains(',')
-                                ? photoBase64.split(',').last
-                                : photoBase64;
-                            imageBytes = base64Decode(cleaned);
-                          } catch (_) {
-                            imageBytes = null;
-                          }
-                        }
-
-                        final String postedDate = _formatPostedDate(
-                          data['createdAt'],
-                        );
-
-                        return GestureDetector(
-                          onTap: () {
-                            _showParentMediaViewerModal(
-                              title: title,
-                              caption: caption,
-                              photoBase64: photoBase64.isNotEmpty ? photoBase64 : null,
-                              videoUrl: videoUrl.isNotEmpty ? videoUrl : null,
-                              postedDate: postedDate,
-                            );
-                          },
-                          child: Container(
-                            padding: const EdgeInsets.all(12),
-                            decoration: BoxDecoration(
-                              color: Colors.white,
-                              borderRadius: BorderRadius.circular(12),
-                              border: Border.all(
-                                color: kDeepOlive.withOpacity(0.12),
-                              ),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Text(
+                            'Upcoming Events',
+                            style: GoogleFonts.sourceSans3(
+                              fontSize: 20,
+                              fontWeight: FontWeight.bold,
+                              color: kDeepOlive,
                             ),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Container(
-                                  height: 60,
-                                  width: double.infinity,
-                                  decoration: BoxDecoration(
-                                    color: kDeepOlive.withOpacity(0.08),
-                                    borderRadius: BorderRadius.circular(8),
+                          ),
+                          IconButton(
+                            icon: const Icon(Icons.close, color: kDeepOlive),
+                            onPressed: () => Navigator.pop(sheetCtx),
+                          ),
+                        ],
+                      ),
+                      const Divider(height: 16),
+                      Expanded(
+                        child: docs.isEmpty
+                            ? Center(
+                                child: Text(
+                                  'No scheduled upcoming events or guest sessions.',
+                                  style: GoogleFonts.sourceSans3(
+                                    color: kDeepOlive.withOpacity(0.6),
                                   ),
-                                  child: ClipRRect(
-                                    borderRadius: BorderRadius.circular(8),
-                                    child: Stack(
-                                      fit: StackFit.expand,
-                                      children: [
-                                        if (imageBytes != null)
-                                          Image.memory(
-                                            imageBytes,
-                                            fit: BoxFit.cover,
-                                            errorBuilder: (_, __, ___) =>
-                                                const Center(
-                                              child: Icon(
-                                                Icons.broken_image,
-                                                color: Colors.grey,
-                                              ),
-                                            ),
-                                          )
-                                        else
-                                          Center(
-                                            child: Icon(
-                                              isInstagramReel
-                                                  ? Icons.camera_alt
-                                                  : Icons.play_circle_fill,
-                                              color: isInstagramReel
-                                                  ? Colors.pink.shade700
-                                                  : kTerracotta,
-                                              size: 32,
-                                            ),
+                                ),
+                              )
+                            : ListView.separated(
+                                controller: scrollController,
+                                itemCount: docs.length,
+                                separatorBuilder: (_, __) =>
+                                    const SizedBox(height: 12),
+                                itemBuilder: (context, index) {
+                                  final doc = docs[index];
+                                  final data =
+                                      doc.data() as Map<String, dynamic>;
+                                  final event =
+                                      UpcomingEvent.fromMap(doc.id, data);
+                                  final String postedDate = _formatPostedDate(
+                                    data['eventDate'] ?? data['createdAt'],
+                                  );
+
+                                  return Material(
+                                    color: Colors.white,
+                                    borderRadius: BorderRadius.circular(14),
+                                    child: InkWell(
+                                      borderRadius: BorderRadius.circular(14),
+                                      onTap: () => _showEventDetailModal(
+                                        event,
+                                        postedDate: postedDate,
+                                      ),
+                                      child: Container(
+                                        padding: const EdgeInsets.all(14),
+                                        decoration: BoxDecoration(
+                                          borderRadius:
+                                              BorderRadius.circular(14),
+                                          border: Border.all(
+                                            color:
+                                                kDeepOlive.withOpacity(0.12),
                                           ),
-                                        if (hasVideo)
-                                          Positioned(
-                                            top: 4,
-                                            right: 4,
+                                        ),
+                                        child: Row(
+                                          children: [
+                                            Expanded(
+                                              child: Column(
+                                                crossAxisAlignment:
+                                                    CrossAxisAlignment.start,
+                                                children: [
+                                                  Row(
+                                                    children: [
+                                                      Container(
+                                                        padding:
+                                                            const EdgeInsets
+                                                                .symmetric(
+                                                          horizontal: 8,
+                                                          vertical: 2,
+                                                        ),
+                                                        decoration:
+                                                            BoxDecoration(
+                                                          color: kTerracotta
+                                                              .withOpacity(
+                                                                  0.12),
+                                                          borderRadius:
+                                                              BorderRadius
+                                                                  .circular(6),
+                                                        ),
+                                                        child: Text(
+                                                          event.category
+                                                              .toUpperCase(),
+                                                          style: GoogleFonts
+                                                              .sourceSans3(
+                                                            fontSize: 10,
+                                                            fontWeight:
+                                                                FontWeight.bold,
+                                                            color: kTerracotta,
+                                                          ),
+                                                        ),
+                                                      ),
+                                                      if (postedDate
+                                                          .isNotEmpty) ...[
+                                                        const SizedBox(
+                                                            width: 6),
+                                                        Text(
+                                                          '• $postedDate',
+                                                          style: GoogleFonts
+                                                              .sourceSans3(
+                                                            fontSize: 11,
+                                                            fontWeight:
+                                                                FontWeight.w600,
+                                                            color: kDeepOlive
+                                                                .withOpacity(
+                                                                    0.55),
+                                                          ),
+                                                        ),
+                                                      ],
+                                                    ],
+                                                  ),
+                                                  const SizedBox(height: 6),
+                                                  Text(
+                                                    event.title,
+                                                    style:
+                                                        GoogleFonts.sourceSans3(
+                                                      fontSize: 16,
+                                                      fontWeight:
+                                                          FontWeight.bold,
+                                                      color: kDeepOlive,
+                                                    ),
+                                                  ),
+                                                  const SizedBox(height: 4),
+                                                  Text(
+                                                    event.description,
+                                                    maxLines: 2,
+                                                    overflow:
+                                                        TextOverflow.ellipsis,
+                                                    style:
+                                                        GoogleFonts.sourceSans3(
+                                                      fontSize: 13,
+                                                      color: kDeepOlive
+                                                          .withOpacity(0.7),
+                                                    ),
+                                                  ),
+                                                ],
+                                              ),
+                                            ),
+                                            const SizedBox(width: 8),
+                                            Icon(
+                                              Icons.arrow_forward_ios_rounded,
+                                              size: 15,
+                                              color: kDeepOlive
+                                                  .withOpacity(0.45),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
+                                  );
+                                },
+                              ),
+                      ),
+                    ],
+                  ),
+                );
+              },
+            );
+          },
+        );
+      },
+    );
+  }
+
+  void _showClassMomentsSheet() {
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: kWarmCream,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (sheetCtx) {
+        return DraggableScrollableSheet(
+          initialChildSize: 0.78,
+          minChildSize: 0.45,
+          maxChildSize: 0.94,
+          expand: false,
+          builder: (context, scrollController) {
+            return StreamBuilder<QuerySnapshot>(
+              stream: _firestore.collection('highlights').snapshots(),
+              builder: (context, snapshot) {
+                if (snapshot.connectionState == ConnectionState.waiting) {
+                  return const Center(
+                    child: CircularProgressIndicator(color: kTerracotta),
+                  );
+                }
+
+                final docs = snapshot.hasData
+                    ? List<QueryDocumentSnapshot>.from(snapshot.data!.docs)
+                    : <QueryDocumentSnapshot>[];
+
+                docs.sort((a, b) {
+                  final dataA = a.data() as Map<String, dynamic>;
+                  final dataB = b.data() as Map<String, dynamic>;
+
+                  final timeA = (dataA['createdAt'] is Timestamp)
+                      ? (dataA['createdAt'] as Timestamp).toDate()
+                      : DateTime(0);
+                  final timeB = (dataB['createdAt'] is Timestamp)
+                      ? (dataB['createdAt'] as Timestamp).toDate()
+                      : DateTime(0);
+
+                  return timeB.compareTo(timeA);
+                });
+
+                return Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Center(
+                        child: Container(
+                          width: 40,
+                          height: 4,
+                          margin: const EdgeInsets.only(bottom: 14),
+                          decoration: BoxDecoration(
+                            color: kDeepOlive.withOpacity(0.25),
+                            borderRadius: BorderRadius.circular(2),
+                          ),
+                        ),
+                      ),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Text(
+                            'Class Moments',
+                            style: GoogleFonts.sourceSans3(
+                              fontSize: 20,
+                              fontWeight: FontWeight.bold,
+                              color: kDeepOlive,
+                            ),
+                          ),
+                          IconButton(
+                            icon: const Icon(Icons.close, color: kDeepOlive),
+                            onPressed: () => Navigator.pop(sheetCtx),
+                          ),
+                        ],
+                      ),
+                      const Divider(height: 16),
+                      Expanded(
+                        child: docs.isEmpty
+                            ? Center(
+                                child: Text(
+                                  'No class highlights or moment clips posted yet.',
+                                  style: GoogleFonts.sourceSans3(
+                                    color: kDeepOlive.withOpacity(0.6),
+                                  ),
+                                ),
+                              )
+                            : GridView.builder(
+                                controller: scrollController,
+                                gridDelegate:
+                                    const SliverGridDelegateWithFixedCrossAxisCount(
+                                  crossAxisCount: 2,
+                                  mainAxisSpacing: 12,
+                                  crossAxisSpacing: 12,
+                                  childAspectRatio: 0.92,
+                                ),
+                                itemCount: docs.length,
+                                itemBuilder: (context, index) {
+                                  final data = docs[index].data()
+                                      as Map<String, dynamic>;
+                                  final String title =
+                                      (data['title'] ?? 'Class Moment')
+                                          .toString();
+                                  final String caption =
+                                      (data['caption'] ?? '').toString().trim();
+                                  final String photoBase64 =
+                                      (data['photoBase64'] ?? '')
+                                          .toString()
+                                          .trim();
+                                  final String videoUrl =
+                                      (data['videoUrl'] ?? '')
+                                          .toString()
+                                          .trim();
+
+                                  final bool hasVideo =
+                                      (data['isVideo'] == true) ||
+                                          videoUrl.isNotEmpty;
+                                  final bool isInstagramReel =
+                                      videoUrl.isNotEmpty &&
+                                          videoUrl
+                                              .toLowerCase()
+                                              .contains('instagram.com');
+
+                                  final Uint8List? imageBytes =
+                                      _decodeCachedBytes(photoBase64);
+
+                                  final String postedDate =
+                                      _formatPostedDate(data['createdAt']);
+
+                                  return GestureDetector(
+                                    onTap: () {
+                                      _showParentMediaViewerModal(
+                                        title: title,
+                                        caption: caption,
+                                        photoBase64: photoBase64.isNotEmpty
+                                            ? photoBase64
+                                            : null,
+                                        videoUrl: videoUrl.isNotEmpty
+                                            ? videoUrl
+                                            : null,
+                                        postedDate: postedDate,
+                                      );
+                                    },
+                                    child: Container(
+                                      padding: const EdgeInsets.all(10),
+                                      decoration: BoxDecoration(
+                                        color: Colors.white,
+                                        borderRadius: BorderRadius.circular(14),
+                                        border: Border.all(
+                                          color: kDeepOlive.withOpacity(0.12),
+                                        ),
+                                      ),
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          Expanded(
                                             child: Container(
-                                              padding: const EdgeInsets.symmetric(
-                                                horizontal: 6,
-                                                vertical: 2,
-                                              ),
+                                              width: double.infinity,
                                               decoration: BoxDecoration(
-                                                color: isInstagramReel
-                                                    ? Colors.pink.shade700
-                                                    : kTerracotta,
+                                                color: kDeepOlive
+                                                    .withOpacity(0.08),
                                                 borderRadius:
-                                                    BorderRadius.circular(6),
+                                                    BorderRadius.circular(10),
                                               ),
-                                              child: Text(
-                                                isInstagramReel ? 'REEL' : 'VIDEO',
-                                                style: GoogleFonts.sourceSans3(
-                                                  fontSize: 9,
-                                                  fontWeight: FontWeight.bold,
-                                                  color: Colors.white,
+                                              child: ClipRRect(
+                                                borderRadius:
+                                                    BorderRadius.circular(10),
+                                                child: Stack(
+                                                  fit: StackFit.expand,
+                                                  children: [
+                                                    if (imageBytes != null)
+                                                      Image.memory(
+                                                        imageBytes,
+                                                        fit: BoxFit.cover,
+                                                        gaplessPlayback: true,
+                                                        errorBuilder: (_, __,
+                                                                ___) =>
+                                                            const Center(
+                                                          child: Icon(
+                                                            Icons.broken_image,
+                                                            color: Colors.grey,
+                                                          ),
+                                                        ),
+                                                      )
+                                                    else
+                                                      Center(
+                                                        child: Icon(
+                                                          isInstagramReel
+                                                              ? Icons.camera_alt
+                                                              : Icons
+                                                                  .play_circle_fill,
+                                                          color: isInstagramReel
+                                                              ? Colors.pink
+                                                                  .shade700
+                                                              : kTerracotta,
+                                                          size: 36,
+                                                        ),
+                                                      ),
+                                                    if (hasVideo)
+                                                      Positioned(
+                                                        top: 6,
+                                                        right: 6,
+                                                        child: Container(
+                                                          padding:
+                                                              const EdgeInsets
+                                                                  .symmetric(
+                                                            horizontal: 6,
+                                                            vertical: 2,
+                                                          ),
+                                                          decoration:
+                                                              BoxDecoration(
+                                                            color: isInstagramReel
+                                                                ? Colors.pink
+                                                                    .shade700
+                                                                : kTerracotta,
+                                                            borderRadius:
+                                                                BorderRadius
+                                                                    .circular(
+                                                                        6),
+                                                          ),
+                                                          child: Text(
+                                                            isInstagramReel
+                                                                ? 'REEL'
+                                                                : 'VIDEO',
+                                                            style: GoogleFonts
+                                                                .sourceSans3(
+                                                              fontSize: 9,
+                                                              fontWeight:
+                                                                  FontWeight
+                                                                      .bold,
+                                                              color:
+                                                                  Colors.white,
+                                                            ),
+                                                          ),
+                                                        ),
+                                                      ),
+                                                  ],
                                                 ),
                                               ),
                                             ),
                                           ),
-                                      ],
-                                    ),
-                                  ),
-                                ),
-                                const SizedBox(height: 8),
-                                Row(
-                                  children: [
-                                    Expanded(
-                                      child: Text(
-                                        title,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: GoogleFonts.sourceSans3(
-                                          fontWeight: FontWeight.bold,
-                                          color: kDeepOlive,
-                                        ),
+                                          const SizedBox(height: 8),
+                                          Text(
+                                            title,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: GoogleFonts.sourceSans3(
+                                              fontWeight: FontWeight.bold,
+                                              fontSize: 14,
+                                              color: kDeepOlive,
+                                            ),
+                                          ),
+                                          if (postedDate.isNotEmpty)
+                                            Text(
+                                              postedDate,
+                                              maxLines: 1,
+                                              style: GoogleFonts.sourceSans3(
+                                                fontSize: 11,
+                                                fontWeight: FontWeight.w600,
+                                                color: kDeepOlive
+                                                    .withOpacity(0.55),
+                                              ),
+                                            ),
+                                          Text(
+                                            caption.isNotEmpty
+                                                ? caption
+                                                : (isInstagramReel
+                                                    ? 'Instagram Reel'
+                                                    : (hasVideo
+                                                        ? 'Class Video'
+                                                        : 'Class Moment')),
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: GoogleFonts.sourceSans3(
+                                              fontSize: 12,
+                                              color:
+                                                  kDeepOlive.withOpacity(0.65),
+                                            ),
+                                          ),
+                                        ],
                                       ),
                                     ),
-                                    if (postedDate.isNotEmpty) ...[
-                                      const SizedBox(width: 4),
-                                      Text(
-                                        '• $postedDate',
-                                        maxLines: 1,
-                                        style: GoogleFonts.sourceSans3(
-                                          fontSize: 10,
-                                          fontWeight: FontWeight.w600,
-                                          color: kDeepOlive.withOpacity(0.55),
-                                        ),
-                                      ),
-                                    ],
-                                  ],
-                                ),
-                                Text(
-                                  caption.isNotEmpty
-                                      ? caption
-                                      : (isInstagramReel
-                                          ? 'Instagram Reel'
-                                          : (hasVideo
-                                              ? 'Class Video'
-                                              : 'Class Moment')),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: GoogleFonts.sourceSans3(
-                                    fontSize: 12,
-                                    color: kDeepOlive.withOpacity(0.6),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        );
-                      },
-                    ),
+                                  );
+                                },
+                              ),
+                      ),
+                    ],
                   ),
-          ],
+                );
+              },
+            );
+          },
         );
       },
     );
@@ -4555,40 +4981,16 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
       );
     }
 
-    try {
-      final cleanBase64 = cleanedSource.contains(',')
-          ? cleanedSource.split(',').last.trim()
-          : cleanedSource;
-      final Uint8List bytes = base64Decode(cleanBase64);
-      return Image.memory(
-        bytes,
-        width: double.infinity,
-        height: height,
-        fit: fit,
-        gaplessPlayback: true,
-        errorBuilder: (_, __, ___) => const SizedBox.shrink(),
-      );
-    } catch (_) {
-      return const SizedBox.shrink();
-    }
-  }
-
-  Uint8List? _decodeBase64ImageBytes(String? rawImage) {
-    final cleanedSource = (rawImage ?? '').trim();
-    if (cleanedSource.isEmpty ||
-        cleanedSource.startsWith('http://') ||
-        cleanedSource.startsWith('https://')) {
-      return null;
-    }
-
-    try {
-      final cleanBase64 = cleanedSource.contains(',')
-          ? cleanedSource.split(',').last.trim()
-          : cleanedSource;
-      return base64Decode(cleanBase64);
-    } catch (_) {
-      return null;
-    }
+    final Uint8List? bytes = _decodeCachedBytes(cleanedSource);
+    if (bytes == null) return const SizedBox.shrink();
+    return Image.memory(
+      bytes,
+      width: double.infinity,
+      height: height,
+      fit: fit,
+      gaplessPlayback: true,
+      errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+    );
   }
 
   void _openFullScreenNetworkPhoto(String imageUrl) {
@@ -4641,7 +5043,7 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
   }) {
     final trimmedPhoto = (photoBase64 ?? '').trim();
     final hasPhoto = trimmedPhoto.isNotEmpty;
-    final Uint8List? decodedBytes = _decodeBase64ImageBytes(trimmedPhoto);
+    final Uint8List? decodedBytes = _decodeCachedBytes(trimmedPhoto);
     final bool isNetworkUrl =
         trimmedPhoto.startsWith('http://') || trimmedPhoto.startsWith('https://');
     final bool canZoom = decodedBytes != null || isNetworkUrl;
@@ -4769,7 +5171,7 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
 
   Widget _buildAnalyticsCard(List<Child> children) {
     return StreamBuilder<QuerySnapshot>(
-      stream: _firestore.collection('warrior_codes').snapshots(),
+      stream: _warriorCodesStream,
       builder: (context, snapshot) {
         final totalAvailableCodes = snapshot.hasData ? snapshot.data!.docs.length : 1;
         final analytics = FamilyAnalytics.fromChildren(children, totalAvailableCodes);
@@ -5104,31 +5506,4 @@ class NotificationsFeedScreen extends StatelessWidget {
     );
   }
 
-  Widget _buildEventImage(String? base64String, {double height = 180}) {
-    if (base64String == null || base64String.trim().isEmpty) {
-      return const SizedBox.shrink();
-    }
-
-    try {
-      final cleanBase64 = base64String.contains(',')
-          ? base64String.split(',').last.trim()
-          : base64String.trim();
-
-      final bytes = base64Decode(cleanBase64);
-
-      return ClipRRect(
-        borderRadius: BorderRadius.circular(12),
-        child: Image.memory(
-          bytes,
-          width: double.infinity,
-          height: height,
-          fit: BoxFit.cover,
-          gaplessPlayback: true,
-          errorBuilder: (context, error, stackTrace) => const SizedBox.shrink(),
-        ),
-      );
-    } catch (e) {
-      return const SizedBox.shrink();
-    }
   }
-}
